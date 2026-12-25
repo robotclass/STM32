@@ -8,14 +8,17 @@
 #ifndef INC_DEFINES_H_
 #define INC_DEFINES_H_
 
-#define VERSION 1
+#define VERSION 2
+
+/* USART1 carries commands. EEPROM diagnostics use I2C to ESP32. */
+#define UART_DEBUG_LOG 0
 
 #define BUTTON_TO 50
 #define BUTTON_LONG_TO 3000
 #define CRC8_POLYNOMIAL 0x07
 
-#define FIFO_BUF_SIZE 64
-#define DMA_BUF_SIZE 32
+#define FIFO_BUF_SIZE 512
+#define DMA_BUF_SIZE 128
 
 #define CMD_REL 0xA0
 #define CMD_TST 0xA1
@@ -73,10 +76,6 @@
 #define STATE_MAINTENANCE 4
 
 #define EEPROM_I2C_ADDRESS 0xA0
-
-#define EEPROM_RULES 0x01
-#define EEPROM_SETTINGS_BASE 0x00
-#define EEPROM_SETTINGS_CRC 0x07
 
 #define COLOR_RED		0b001
 #define COLOR_GREEN		0b010

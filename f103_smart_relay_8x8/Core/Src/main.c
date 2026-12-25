@@ -39,7 +39,7 @@ struct PinType {
 struct Rule {
 	uint16_t det;
 	uint16_t sig;
-	uint8_t state;
+	uint8_t state; // reserved for old default initializers
 };
 /* USER CODE END PTD */
 
@@ -93,7 +93,7 @@ uint8_t dma_buf[DMA_BUF_SIZE] = {0,};
 uint8_t fifo_buf[FIFO_BUF_SIZE] = {0,};
 volatile uint16_t fifo_count = 0;
 volatile uint16_t dma_count = 0;
-volatile uint8_t dma_ready = 0;
+
 
 //uint8_t uart_buffer[BUFF_SIZE];
 //uint8_t uart_packet[5];
@@ -102,9 +102,9 @@ volatile uint8_t dma_ready = 0;
 uint8_t system_state = STATE_IDLE;
 uint16_t relay_v = 0; // last relay vector
 
-uint8_t det_ready = 0; // is det interrupt triggered
-uint16_t det_v = 0; // last mains detection vector
-
+static volatile uint8_t sampling, stableInputs, pendingEdges;
+static uint8_t stableCount[DET_SIZE];
+#define FILTER_MS 40U
 // обслуживание
 uint8_t mt_selected = 0; // текущее выбранное реле
 
@@ -116,8 +116,8 @@ volatile uint16_t btn_pushed_long_pin = 0;
 volatile uint32_t btn_next = 0;
 volatile uint32_t btn_long_next = 0;
 
-volatile uint8_t led_counter = 0;
-uint8_t led_color = 0;
+static uint32_t ledTick;
+static uint8_t ledPulse;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -131,21 +131,85 @@ static void MX_I2C1_Init(void);
 /* USER CODE BEGIN PFP */
 
 void resetEEPROM(void);
-void saveEEPROM(void);
 
 void handleButtons(void);
 //void addRule(uint8_t det, uint16_t sig);
-void resetRules(void);
+
 void handleRules(void);
-uint16_t getDetVector(void);
+
 //uint8_t collectPacket();
 void handleUART(void);
-void setRelay(uint8_t n, uint8_t v);
+
 void setRelays(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+/* UART producer runs in the DMA/USART interrupt; the main loop takes lines
+ * under a short critical section. Oversized input is discarded to newline. */
+static volatile uint32_t uart_rx_overflows = 0;
+static volatile uint32_t uart_rx_errors = 0;
+static volatile uint8_t uart_rx_discard = 0;
+static volatile uint8_t uart_rx_restart = 0;
+
+static void uartPushByte(uint8_t value)
+{
+    if (uart_rx_discard) {
+        if (value == '\n') uart_rx_discard = 0;
+        return;
+    }
+    if (value==0) { fifo_count=0; uart_rx_discard=1; return; }
+    if (fifo_count >= FIFO_BUF_SIZE) {
+        fifo_count = 0;
+        uart_rx_overflows++;
+        uart_rx_discard = value != '\n';
+        return;
+    }
+    fifo_buf[fifo_count++] = value;
+}
+
+static uint8_t uartReadLine(uint8_t *line)
+{
+    uint16_t length = 0;
+    uint32_t interrupt_state = __get_PRIMASK();
+    __disable_irq();
+    while (length < fifo_count && fifo_buf[length] != '\n') length++;
+    if (length == fifo_count) {
+        __set_PRIMASK(interrupt_state);
+        return 0;
+    }
+    length++;
+    if (length >= FIFO_BUF_SIZE) {
+        memmove(fifo_buf, fifo_buf + length, fifo_count - length);
+        fifo_count -= length;
+        uart_rx_overflows++;
+        __set_PRIMASK(interrupt_state);
+        return 0;
+    }
+    memcpy(line, fifo_buf, length);
+    line[length] = '\0';
+    memmove(fifo_buf, fifo_buf + length, fifo_count - length);
+    fifo_count -= length;
+    __set_PRIMASK(interrupt_state);
+    return 1;
+}
+
+static void uartRecoverReceive(void)
+{
+    if (!uart_rx_restart) return;
+    HAL_UART_AbortReceive(&huart1);
+    uint32_t interrupt_state = __get_PRIMASK();
+    __disable_irq();
+    fifo_count = 0;
+    dma_count = 0;
+    uart_rx_discard = 0;
+    uart_rx_restart = 0;
+    __set_PRIMASK(interrupt_state);
+    __HAL_UART_CLEAR_OREFLAG(&huart1);
+    if (HAL_UARTEx_ReceiveToIdle_DMA(&huart1, dma_buf, DMA_BUF_SIZE) != HAL_OK)
+        uart_rx_restart = 1;
+}
+
 
 void setSysLed(uint8_t color, uint8_t st){
 	if( color & COLOR_RED )
@@ -163,24 +227,20 @@ void toggleSysLed(uint8_t color){
 	if( color & COLOR_BLUE )
 		HAL_GPIO_TogglePin(LEDB_GPIO_Port, LEDB_Pin);
 }
-void blinkSysLed(uint8_t n, uint16_t d, uint8_t color){
-	for(uint8_t i=0; i<n*2; i++){
-		toggleSysLed(color);
-		HAL_Delay(d);
-	}
+static void pulseGreen(void){
+    ledTick=HAL_GetTick();
+    ledPulse=1;
+    setSysLed(COLOR_GREEN,1);
 }
-void startBlinkSysLed(uint16_t d, uint8_t color){
-	setSysLed(color, 0);
-	htim3.Init.Period = d*2-1;
-	HAL_TIM_Base_Init(&htim3);
-	HAL_TIM_Base_Start_IT(&htim3);
-	//led_counter = n*2;
-	led_color = color;
+static void serviceLed(void){
+    uint32_t elapsed=HAL_GetTick()-ledTick;
+    if(system_state==STATE_MAINTENANCE){
+        if(elapsed>=100){toggleSysLed(COLOR_PURPLE); ledTick=HAL_GetTick();}
+    } else if(ledPulse && elapsed>=100){
+        setSysLed(COLOR_GREEN,0);
+        ledPulse=0;
+    }
 }
-void stopBlinkSysLed(){
-	HAL_TIM_Base_Stop_IT(&htim3);
-}
-
 // вычисление CRC-8
 uint8_t crc8(uint8_t *data, uint8_t length) {
     uint8_t crc = 0x00;
@@ -200,128 +260,93 @@ uint8_t crc8(uint8_t *data, uint8_t length) {
     return crc;
 }
 
-// преобразование строки 1,2,3,.. в массив uint8_t*
-uint16_t parseList(const char* ptr){
-    char tmp[64];
-    uint16_t data = 0;
-    char *v = NULL;
-
-    if( *ptr==']' ){
-        return 0;
+// Two independent banks. Legacy addresses 0..61 are never accessed.
+// Page 0 commits a generation after three verified data pages.
+#define BANK_A 64U
+#define BANK_B 96U
+#define IO_MS 20U
+static uint8_t activeBank, generation, storageReady;
+static int readBytes(uint8_t addr,uint8_t *buf,uint8_t len){
+    for(unsigned i=0;i<3;i++){
+        if(HAL_I2C_Mem_Read(&hi2c1,EEPROM_I2C_ADDRESS,addr,I2C_MEMADD_SIZE_8BIT,
+                            buf,len,IO_MS)==HAL_OK) return 1;
+        HAL_Delay(1);
     }
-
-    const char *end = strchr(ptr, ']');
-    strncpy(tmp, ptr, end-ptr);
-    tmp[end-ptr] = '\0';
-
-    v = strtok(tmp, ",");
-
-    while (v != NULL) {
-        data |= 1<<atoi(v);
-        v = strtok(NULL, ",");
+    return 0;
+}
+static int writePage(uint8_t addr,uint8_t *buf){
+    uint8_t check[8];
+    if(HAL_I2C_Mem_Write(&hi2c1,EEPROM_I2C_ADDRESS,addr,I2C_MEMADD_SIZE_8BIT,
+                         buf,8,IO_MS)!=HAL_OK) return 0;
+    for(unsigned i=0;i<12;i++){
+        HAL_Delay(1);
+        if(HAL_I2C_IsDeviceReady(&hi2c1,EEPROM_I2C_ADDRESS,1,5)==HAL_OK)
+            return readBytes(addr,check,8) && !memcmp(check,buf,8);
     }
-    return data;
+    return 0;
 }
-
-// отправка строки с параметрами UART
-void printfUART(const char* fmt, ...) {
-    char buff[256];
-    va_list args;
-    va_start(args, fmt);
-    vsnprintf(buff, sizeof(buff), fmt, args);
-    HAL_UART_Transmit(&huart1, (uint8_t*)buff, strlen(buff),
-                      HAL_MAX_DELAY);
-    va_end(args);
+static int validBank(uint8_t *b){
+    if(memcmp(b,"RLY2",4) || b[5]!=RULES_SIZE || b[7]!=crc8(b,7) ||
+       b[6]!=crc8(b+8,24)) return 0;
+    for(unsigned i=0;i<RULES_SIZE;i++){
+        uint8_t *r=b+8+3*i;
+        if(r[2]!=(uint8_t)(crc8(r,2)^i) || (!r[0])!=(!r[1])) return 0;
+    }
+    return 1;
 }
-
-// проверка не пуста ли EEPROM
-uint8_t checkEEPROM(){
-	uint8_t data[8];
-	HAL_I2C_Mem_Read(&hi2c1, EEPROM_I2C_ADDRESS, EEPROM_SETTINGS_BASE, I2C_MEMADD_SIZE_8BIT, data, 8, HAL_MAX_DELAY);
-	return data[EEPROM_SETTINGS_CRC] == 0xA5;
+static int loadEEPROM(void){
+    uint8_t a[32],b[32];
+    int ra=readBytes(BANK_A,a,32),rb=readBytes(BANK_B,b,32);
+    int va=ra && validBank(a),vb=rb && validBank(b);
+    storageReady=ra && rb;
+    if(!va && !vb) return 0;
+    uint8_t *src=vb && (!va || (uint8_t)(b[4]-a[4])<128) ? b:a;
+    activeBank=src==a ? BANK_A:BANK_B;
+    generation=src[4];
+    for(unsigned i=0;i<RULES_SIZE;i++){
+        rules[i].det=src[8+i*3];
+        rules[i].sig=src[9+i*3];
+    }
+    return 1;
 }
-
-// сброс EEPROM до значений по умолчанию
+static int saveRules(const struct Rule *next){
+    if(!storageReady) return 0;
+    uint8_t addr=activeBank==BANK_A ? BANK_B:BANK_A;
+    uint8_t b[32]={'R','L','Y','2',(uint8_t)(generation+1),RULES_SIZE};
+    uint8_t check[32],invalid[8]={0};
+    for(unsigned i=0;i<RULES_SIZE;i++){
+        uint8_t *r=b+8+i*3;
+        r[0]=next[i].det;
+        r[1]=next[i].sig;
+        r[2]=crc8(r,2)^i;
+    }
+    b[6]=crc8(b+8,24);
+    b[7]=crc8(b,7);
+    if(!writePage(addr,invalid)) return 0;
+    for(unsigned i=8;i<32;i+=8)
+        if(!writePage(addr+i,b+i)) return 0;
+    if(!writePage(addr,b) || !readBytes(addr,check,32) || memcmp(check,b,32)) return 0;
+    activeBank=addr;
+    generation=b[4];
+    memcpy(rules,next,sizeof rules);
+    setSysLed(COLOR_RED,0);
+    return 1;
+}
 void resetEEPROM(void){
-	#ifdef DEBUG
-	printfUART("Fill EEPROM with defaults...");
-	#endif
-
-	struct Rule tmp_rules[RULES_SIZE] = DEFAULT_RULES;
-	for(uint8_t i=0; i<RULES_SIZE; i++){
-		memcpy(&rules[i], &tmp_rules[i], sizeof(struct Rule));
-	}
-
-	#ifdef DEBUG
-	printfUART("ok\n");
-	#endif
-	saveEEPROM();
-	NVIC_SystemReset();
+    const struct Rule defaults[RULES_SIZE]=DEFAULT_RULES;
+    if(saveRules(defaults)) NVIC_SystemReset();
+    else setSysLed(COLOR_RED,1);
+}
+static void startWatchdog(void){
+    IWDG->KR=0xCCCC;
+    IWDG->KR=0x5555;
+    IWDG->PR=4; // LSI / 64
+    IWDG->RLR=1562;
+    while(IWDG->SR) {}
+    IWDG->KR=0xAAAA;
 }
 
-// сохранение i-го правила в EEPROM
-void saveRuleEEPROM(uint8_t idx){
-	uint8_t data[8];
 
-	data[0] = rules[idx].det & 0xFF;
-	data[1] = (rules[idx].det>>8) & 0xFF;
-
-	data[2] = rules[idx].sig & 0xFF;
-	data[3] = (rules[idx].sig>>8) & 0xFF;
-
-	data[4] = rules[idx].state;
-
-	HAL_I2C_Mem_Write(&hi2c1, EEPROM_I2C_ADDRESS, EEPROM_RULES+idx*8, I2C_MEMADD_SIZE_8BIT, data, 5, HAL_MAX_DELAY);
-	HAL_Delay(5);
-
-}
-
-// сохранение настроек в EEPROM
-void saveEEPROM(void){
-	#ifdef DEBUG
-	printfUART("Save EEPROM...");
-	#endif
-
-	uint8_t data[8];
-	data[EEPROM_SETTINGS_CRC] = 0xA5;
-
-	HAL_I2C_Mem_Write(&hi2c1, EEPROM_I2C_ADDRESS, EEPROM_SETTINGS_BASE, I2C_MEMADD_SIZE_8BIT, data, 8, HAL_MAX_DELAY);
-	HAL_Delay(5);
-
-	for(uint8_t i=0; i<RULES_SIZE; i++){
-		saveRuleEEPROM(i);
-	}
-
-	#ifdef DEBUG
-	printfUART("ok\n");
-	#endif
-}
-
-// чтение настроек из EEPROM
-void loadEEPROM(void){
-	#ifdef DEBUG
-	printfUART("Load EEPROM...");
-	#endif
-
-	uint8_t data[8];
-	for(uint8_t i=0; i<RULES_SIZE; i++){
-		HAL_I2C_Mem_Read(&hi2c1, EEPROM_I2C_ADDRESS, EEPROM_RULES+i*8, I2C_MEMADD_SIZE_8BIT, data, 5, HAL_MAX_DELAY);
-
-		rules[i].det = data[0] | (data[1]<<8);
-		rules[i].sig = data[2] | (data[3]<<8);
-		rules[i].state = data[4];
-	}
-
-	#ifdef DEBUG
-	printfUART("ok\n");
-	#endif
-}
-/* USER CODE END 0 */
-
-/**
-  * @brief  The application entry point.
-  * @retval int
-  */
 int main(void)
 {
 
@@ -353,59 +378,35 @@ int main(void)
   MX_TIM3_Init();
   MX_I2C1_Init();
   /* USER CODE BEGIN 2 */
-  //HAL_UART_Receive_IT(&huart1, (uint8_t *)uart_buffer, BUFF_SIZE);
-  HAL_UARTEx_ReceiveToIdle_DMA(&huart1, dma_buf, DMA_BUF_SIZE); // запуск UART в DMA режиме
-	__HAL_DMA_DISABLE_IT(&hdma_usart1_rx, DMA_IT_HT); // отключение прерывание по половине DMA буфера
-
+  startWatchdog();
+  if(!loadEEPROM() || !storageReady) setSysLed(COLOR_RED,1);
+  sampling=1;
+  if(!HAL_GPIO_ReadPin(BTNSET_GPIO_Port,BTNSET_Pin)){
+      system_state=STATE_MAINTENANCE;
+      while(!HAL_GPIO_ReadPin(BTNSET_GPIO_Port,BTNSET_Pin)){
+          serviceLed();
+          IWDG->KR=0xAAAA;
+      }
+      btn_next=btn_pushed_pin=btn_pushed_long_pin=0;
+  } else {
+      // Start with outputs off, apply parity of qualified inputs once.
+      HAL_Delay(FILTER_MS+2);
+      handleRules();
+      if(HAL_UARTEx_ReceiveToIdle_DMA(&huart1,dma_buf,DMA_BUF_SIZE)!=HAL_OK)
+          uart_rx_restart=1;
+  }
   /* USER CODE END 2 */
-
-  /* Infinite loop */
   /* USER CODE BEGIN WHILE */
-
-	// если eeprom пуста
-	// сброс настроек в EEPROM
-	if( !checkEEPROM() ){
-		blinkSysLed(10, 50, COLOR_BLUE);
-		#ifdef DEBUG
-		printfUART("HW Reset\n");
-		#endif
-		resetEEPROM();
-	// считывание настроек из EEPROM
-	} else {
-		loadEEPROM();
-	}
-
-	// активация режима обслуживания - если кнопка SET нажата при запуске
-	if( !HAL_GPIO_ReadPin(BTNSET_GPIO_Port, BTNSET_Pin) ){
-		while(!HAL_GPIO_ReadPin(BTNSET_GPIO_Port, BTNSET_Pin)); // пока нажата ждём
-		#ifdef DEBUG
-	  	printfUART("Maintenance mode\n");
-		#endif
-
-	  	system_state = STATE_MAINTENANCE;
-	  	startBlinkSysLed(50, COLOR_PURPLE);
-	} else {
-		blinkSysLed(1, 200, COLOR_RED);
-		blinkSysLed(1, 200, COLOR_GREEN);
-		blinkSysLed(1, 200, COLOR_BLUE);
-
-		system_state = STATE_IDLE; // иначе - рабочий режим
-		handleRules();
-	}
-
-	while (1){
+  while(1){
     /* USER CODE END WHILE */
-
     /* USER CODE BEGIN 3 */
-	  if(system_state == STATE_MAINTENANCE){
-		  handleButtons();
-	  } else {
-		  handleUART();
-		  if(det_ready){
-			  det_ready = 0;
-			  handleRules();
-		  }
-	  }
+    serviceLed();
+    if(system_state==STATE_MAINTENANCE) handleButtons();
+    else {
+        handleRules();
+        handleUART();
+    }
+    IWDG->KR=0xAAAA;
   }
   /* USER CODE END 3 */
 }
@@ -643,7 +644,7 @@ static void MX_GPIO_Init(void)
                            DET4_Pin DET3_Pin DET2_Pin DET1_Pin */
   GPIO_InitStruct.Pin = DET8_Pin|DET7_Pin|DET6_Pin|DET5_Pin
                           |DET4_Pin|DET3_Pin|DET2_Pin|DET1_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING_FALLING;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
@@ -712,7 +713,7 @@ void handleButtons(void){
 		return;
 	}
 
-	if( HAL_GetTick() < btn_next ){
+	if( (int32_t)(HAL_GetTick()-btn_next)<0 ){
 		return;
 	}
 
@@ -722,10 +723,10 @@ void handleButtons(void){
 	}
 
 	// сработка по долгому нажатию
-    if( btn_pushed_long_pin && HAL_GetTick() > btn_long_next ){
+    if( btn_pushed_long_pin && (int32_t)(HAL_GetTick()-btn_long_next)>=0 ){
 		switch( btn_pushed_long_pin ){
 		case BTNSET_Pin:
-			blinkSysLed(10,50,COLOR_BLUE);
+			
 			resetEEPROM();
 			break;
 		}
@@ -752,272 +753,194 @@ void handleButtons(void){
 	}
 }
 
-// сброс правила
-void resetRules(void){
-	//rules_q = 0;
-	for(uint8_t i=0; i<RULES_SIZE; i++){
-		rules[i].det = 0;
-		rules[i].sig = 0;
-		rules[i].state = 0;
-	}
+// SysTick samples PA7..PA0. Parity preserves the net effect of all
+// qualified edges even during I2C writes or blocking serial transfers.
+void sampleInputs(void){
+    if(!sampling) return;
+    uint32_t pins=GPIOA->IDR;
+    for(unsigned i=0;i<DET_SIZE;i++){
+        uint8_t bit=1U<<i;
+        if((!(pins & dets[i].pin)) == !!(stableInputs & bit)) stableCount[i]=0;
+        else if(++stableCount[i]>=FILTER_MS){
+            stableCount[i]=0;
+            stableInputs^=bit;
+            pendingEdges^=bit;
+        }
+    }
+}
+static uint8_t reportedInputs;
+void handleRules(void){
+    uint32_t primask=__get_PRIMASK();
+    __disable_irq();
+    uint8_t edges=pendingEdges;
+    pendingEdges=0;
+    reportedInputs=stableInputs;
+    __set_PRIMASK(primask);
+    if(!edges) return;
+    for(unsigned i=0;i<RULES_SIZE;i++){
+        unsigned changed=edges & rules[i].det;
+        while(changed){
+            relay_v^=rules[i].sig;
+            changed&=changed-1;
+        }
+    }
+    setRelays();
 }
 
-/* обработчик правил
- * правило - [детекторы, реле, состояние]
- * 1) определяем какие именно детекторы сменили своё состояние после последнего опроса
- * 2) перебираем правила и ищем, в каком правиле встречаются эти детекторы
- * 3) если правило в активном состоянии -> выключаем реле, меняем состояние правила
- * Пример:
- * правило [_11, _100, 0]
- * сработка детектора _1
- * 1) диф.вектор = _11 & _1 = _1
- * 2) найдено правило [0]
- * 3) правило неактивно -> активируем, включаем реле _100
- * сработка детектора _10
- * 1) диф.вектор = _11 & _10 = _10
- * 2) найдено правило [0]
- * 3) правило активно -> деактивируем, выключаем реле _100
- */
-void handleRules(){
-	uint16_t current_det_v = getDetVector();
-	uint16_t det_diff = current_det_v ^ det_v; // вектор смены состояния: 1 - была смена, 0 - не было
-	if( !det_diff ){
-		return;
-	}
-	for( uint8_t i=0; i<RULES_SIZE; i++ ){
-		if( det_diff & rules[i].det){ // если в i-е правиле есть один из измененных детекторов
-			if( rules[i].state){ // если i-е правило уже активно
-				relay_v &= ~rules[i].sig; // выключить все реле в правиле
-			} else {
-				relay_v |= rules[i].sig; // включить все реле в правиле
-			}
-			rules[i].state = !rules[i].state; // смена состояния реле
-		}
-	}
-	det_v = current_det_v;
-	setRelays();
+static int parseMask(const char **cursor,uint16_t *mask){
+    const char *p=*cursor;
+    if(*p++!='[') return 0;
+    *mask=0;
+    if(*p!=']'){
+        for(;;){
+            if(*p<'0'||*p>'7') return 0;
+            *mask|=1U<<(*p++-'0');
+            if(*p!=',') break;
+            p++;
+        }
+    }
+    if(*p!=']') return 0;
+    *cursor=p+1;
+    return 1;
 }
-
-// получение вектора детекторов
-uint16_t getDetVector(){
-	uint16_t state = 0;
-	for(uint8_t i=0; i<DET_SIZE; i++){
-		if( !HAL_GPIO_ReadPin(dets[i].port, dets[i].pin) ){
-			state |= 1<<i;
-		} else {
-			state &= ~(1<<i);
-		}
-	}
-	return state;
+static int parseRule(const char *p,struct Rule *r){
+    if(*p++!=',' || !parseMask(&p,&r->det) ||
+       *p++!=',' || !parseMask(&p,&r->sig) || *p++!=',') return 0;
+    // Legacy state field is accepted but outputs are the only source of state.
+    return (*p=='0'||*p=='1') && !p[1] && ((!r->det)==(!r->sig));
 }
-
-// обработчик UART
-void handleUART(void){
-	uint8_t data_ready = 0;
-	uint8_t data[FIFO_BUF_SIZE];
-	uint8_t tmp[FIFO_BUF_SIZE];
-
-	// реализация FIFO поведения буфера fifo_buf
-	// вырезаем кусок до \n
-	// сдвигаем остатки в начало буфера
-	if( dma_ready ){
-		dma_ready = 0;
-		for( uint8_t i=0; i<fifo_count; i++ ){
-			if( fifo_buf[i]=='\n' ){ // ищем \n
-				data_ready = 1;
-				memcpy(data, fifo_buf, i+1); // копируем в data кусок буфера до символа \n
-				memcpy(tmp, fifo_buf+i+1, FIFO_BUF_SIZE-i-1); // копируем в tmp остаток буфера
-				memcpy(fifo_buf, tmp, FIFO_BUF_SIZE); // копируем в буфер остаток tmp
-				fifo_count -= (i+1); // уменьшаем действительный размер буфера
-				break;
-			}
-		}
-	}
-
-	if( data_ready ){
-        data_ready = 0;
-
-        char strv[64];
-        char str[64];
-
-        uint8_t v_collect_idx = 0;
-        uint8_t v_collect = 1;
-        uint8_t v_end = 0;
-
-        // сборка сообщения
-        for( uint8_t i=0; i<FIFO_BUF_SIZE; i++){
-            if( v_collect ){
-                str[v_collect_idx++] = data[i];
-                if( v_collect_idx == FIFO_BUF_SIZE ){
-                	v_collect_idx = 0;
-                }
-
-                if( data[i] == ' ' ){
-                    v_collect = 0;
-                } else
-                if( data[i] == '\n' ){
-                    v_collect = 0;
-                    v_end = 1;
+static void processLine(char *line){
+    char *end=strchr(line,'\n');
+    if(!end) return;
+    if(end>line && end[-1]=='\r') end--;
+    *end=0;
+    if(!*line) return;
+    if(*line=='S'){
+        uint8_t mask=0,values=0;
+        const char *p=line;
+        for(;;){
+            if(p[0]!='S'||p[1]<'0'||p[1]>'7'||p[2]!='='||
+               (p[3]!='0' && p[3]!='1')) return;
+            uint8_t bit=1U<<(p[1]-'0');
+            mask|=bit;
+            if(p[3]=='1') values|=bit;
+            else values&=~bit;
+            p+=4;
+            if(!*p) break;
+            if(*p++!=' ') return;
+        }
+        relay_v=(relay_v & ~mask)|values;
+        setRelays();
+        return;
+    }
+    if(*line=='U'){
+        if(line[1]!='=' || line[2]<'0' || line[2]>'7') return;
+        struct Rule next[RULES_SIZE];
+        memcpy(next,rules,sizeof next);
+        unsigned i=line[2]-'0';
+        if(!parseRule(line+3,&next[i])) return;
+        if(activeBank && next[i].det==rules[i].det && next[i].sig==rules[i].sig) return;
+        if(!saveRules(next)) setSysLed(COLOR_RED,1);
+        return;
+    }
+    if(line[1]) return;
+    char uart_send_buf[384];
+    uint16_t pos;
+    switch(line[0]){
+    case 'Y':
+        pos = 0;
+        uart_send_buf[pos++] = DP_CMD_SEND;
+        uart_send_buf[pos++] = '[';
+        for(uint8_t r=0; r<RULES_SIZE; r++){
+            uart_send_buf[pos++] = '[';
+            uart_send_buf[pos++] = '[';
+            for(uint8_t i=0; i<DET_SIZE; i++){
+                if( rules[r].det & (1<<i) ){
+                    pos += sprintf(uart_send_buf+pos,"%d,", i);
                 }
             }
+            if( rules[r].det ) pos--;
+            uart_send_buf[pos++] = ']';
+            uart_send_buf[pos++] = ',';
+            uart_send_buf[pos++] = '[';
 
-            if( !v_collect ){
-                v_collect = 1;
-                str[v_collect_idx-1] = '\0';
-            	strncpy(strv, str+1, v_collect_idx-1);
+            for(uint8_t i=0; i<REL_SIZE; i++){
+                if( rules[r].sig & (1<<i) ){
+                    pos += sprintf(uart_send_buf+pos,"%d,", i);
+                }
+            }
+            if( rules[r].sig ) pos--;
+            uart_send_buf[pos++] = ']';
+            uart_send_buf[pos++] = ',';
 
-                char uart_send_buf[128];
-            	uint8_t pos;
-        		int rel_n, rel_v;
+            pos += sprintf(uart_send_buf+pos,"%d", !!rules[r].sig && ((relay_v & rules[r].sig)==rules[r].sig));
+            uart_send_buf[pos++] = ']';
+            uart_send_buf[pos++] = ',';
+        }
+        uart_send_buf[pos-1] = ']';
+        uart_send_buf[pos++] = '\n';
+        HAL_UART_Transmit(&huart1, (uint8_t*)uart_send_buf, pos, 200);
+        break;
+    // тестирование
+    case 'T':
+        sprintf(uart_send_buf, "OK\n");
+        HAL_UART_Transmit(&huart1, (uint8_t*)uart_send_buf, strlen(uart_send_buf), 200);
+        pulseGreen();
+        break;
+    // состояние реле
+    case 'I':
+        pos = 0;
+        uart_send_buf[pos++] = DP_CMD_SEND;
+        uart_send_buf[pos++] = '[';
+        uart_send_buf[pos++] = '[';
 
-            	switch( str[0] ){
-            	// приём состояния реле
-            	case 'S':
-            		if( sscanf(strv, "%d=%d", &rel_n, &rel_v) == 2){
-            			setRelay((uint8_t)rel_n, (uint8_t)rel_v);
-            		}
-            		break;
-            	// задать правило
-            	// U=[],[],[]
-            	case 'U':
-            	    char* ptr = strv + 1;
-
-            	    uint8_t rule_idx = atoi(ptr);
-
-            	    uint16_t rule_det;
-            	    uint16_t rule_sig;
-            	    uint8_t rule_state;
-
-            	    // детекторы
-            	    while( *ptr != '[' ) ptr++;
-            	    ptr++; // первая цифра или ]
-            	    rule_det = parseList(ptr);
-
-            	    // реле
-            	    while( *ptr != '[' ) ptr++;
-            	    ptr++; // первая цифра или ]
-            	    rule_sig = parseList(ptr);
-
-            	    // инверсия
-            	    while( *ptr != ']' ) ptr++;
-            	    ptr++; ptr++;
-            	    rule_state = atoi(ptr);
-
-            	    rules[rule_idx].det = rule_det;
-            	    rules[rule_idx].sig = rule_sig;
-            	    rules[rule_idx].state = rule_state;
-
-            	    saveRuleEEPROM(rule_idx);
-            		break;
-                // список правил
-            	case 'Y':
-            		pos = 0;
-            		uart_send_buf[pos++] = DP_CMD_SEND;
-            		uart_send_buf[pos++] = '[';
-            		for(uint8_t r=0; r<RULES_SIZE; r++){
-                		uart_send_buf[pos++] = '[';
-                		uart_send_buf[pos++] = '[';
-                		for(uint8_t i=0; i<DET_SIZE; i++){
-                			if( rules[r].det & (1<<i) ){
-                				pos += sprintf(uart_send_buf+pos,"%d,", i);
-                			}
-                		}
-                		if( rules[i].det ) pos--;
-                		uart_send_buf[pos++] = ']';
-                		uart_send_buf[pos++] = ',';
-                		uart_send_buf[pos++] = '[';
-
-                		for(uint8_t i=0; i<REL_SIZE; i++){
-                			if( rules[r].sig & (1<<i) ){
-                				pos += sprintf(uart_send_buf+pos,"%d,", i);
-                			}
-                		}
-                		if( rules[r].sig ) pos--;
-                		uart_send_buf[pos++] = ']';
-                		uart_send_buf[pos++] = ',';
-
-        				pos += sprintf(uart_send_buf+pos,"%d", rules[r].state);
-                		uart_send_buf[pos++] = ']';
-                		uart_send_buf[pos++] = ',';
-            		}
-            		uart_send_buf[pos-1] = ']';
-            		uart_send_buf[pos++] = '\n';
-            		HAL_UART_Transmit(&huart1, (uint8_t*)uart_send_buf, pos, 200);
-            		break;
-            	// тестирование
-            	case 'T':
-            		sprintf(uart_send_buf, "OK\n");
-            		HAL_UART_Transmit(&huart1, (uint8_t*)uart_send_buf, strlen(uart_send_buf), 200);
-            		blinkSysLed(1,200,COLOR_GREEN);
-            		break;
-            	// состояние реле
-            	case 'I':
-            		pos = 0;
-            		uart_send_buf[pos++] = DP_CMD_SEND;
-            		uart_send_buf[pos++] = '[';
-            		uart_send_buf[pos++] = '[';
-
-            		uint16_t det_v = getDetVector();
-            		for(uint8_t i=0; i<DET_SIZE; i++){
-            			if( det_v & (1<<i) ){
-            				pos += sprintf(uart_send_buf+pos,"%d,", i);
-            			}
-            		}
-            		if( det_v ) pos--;
-            		uart_send_buf[pos++] = ']';
-            		uart_send_buf[pos++] = ',';
-            		uart_send_buf[pos++] = '[';
-
-            		for(uint8_t i=0; i<REL_SIZE; i++){
-            			if( relay_v & (1<<i) ){
-            				pos += sprintf(uart_send_buf+pos,"%d,", i);
-            			}
-            		}
-            		if( relay_v ) pos--;
-            		uart_send_buf[pos++] = ']';
-            		uart_send_buf[pos++] = ']';
-            		uart_send_buf[pos++] = '\n';
-
-            		HAL_UART_Transmit(&huart1, (uint8_t*)uart_send_buf, pos, 200);
-            		blinkSysLed(1,200,COLOR_GREEN);
-            		break;
-            	// сброс
-            	case 'R':
-            		sprintf(uart_send_buf, "OK\n");
-            		HAL_UART_Transmit(&huart1, (uint8_t*)uart_send_buf, strlen(uart_send_buf), 200);
-            		NVIC_SystemReset();
-            		break;
-            	// версия
-            	case 'V':
-            		sprintf(uart_send_buf, "%d\n", VERSION);
-            		HAL_UART_Transmit(&huart1, (uint8_t*)uart_send_buf, strlen(uart_send_buf), 200);
-            		break;
-            	}
-
-                v_collect_idx = 0;
-                if(v_end) break;
+        uint16_t det_v = reportedInputs;
+        for(uint8_t i=0; i<DET_SIZE; i++){
+            if( det_v & (1<<i) ){
+                pos += sprintf(uart_send_buf+pos,"%d,", i);
             }
         }
-	}
-}
+        if( det_v ) pos--;
+        uart_send_buf[pos++] = ']';
+        uart_send_buf[pos++] = ',';
+        uart_send_buf[pos++] = '[';
 
-// изменение состояния n-го реле
-void setRelay(uint8_t n, uint8_t v){
-	if( n >= REL_SIZE ){
-		return;
-	}
-	if( v ){
-		relay_v |= 1<<n;
-	} else {
-		relay_v &= ~(1<<n);
-	}
-	//blinkSysLed(1,200,COLOR_GREEN);
-	setRelays();
+        for(uint8_t i=0; i<REL_SIZE; i++){
+            if( relay_v & (1<<i) ){
+                pos += sprintf(uart_send_buf+pos,"%d,", i);
+            }
+        }
+        if( relay_v ) pos--;
+        uart_send_buf[pos++] = ']';
+        uart_send_buf[pos++] = ']';
+        uart_send_buf[pos++] = '\n';
+
+        HAL_UART_Transmit(&huart1, (uint8_t*)uart_send_buf, pos, 200);
+        pulseGreen();
+        break;
+    // сброс
+    case 'R':
+        sprintf(uart_send_buf, "OK\n");
+        HAL_UART_Transmit(&huart1, (uint8_t*)uart_send_buf, strlen(uart_send_buf), 200);
+        NVIC_SystemReset();
+        break;
+    // версия
+    case 'V':
+        sprintf(uart_send_buf, "%d\n", VERSION);
+        HAL_UART_Transmit(&huart1, (uint8_t*)uart_send_buf, strlen(uart_send_buf), 200);
+        break;
+    }
+
+}
+void handleUART(void){
+    static uint8_t data[FIFO_BUF_SIZE];
+    uartRecoverReceive();
+    if(uartReadLine(data)) processLine((char *)data);
 }
 
 // включение реле, отмеченных битами в векторе relay_v
 void setRelays(void){
-	#ifdef DEBUG
+	#if UART_DEBUG_LOG
 	printfUART("Set relays %d\n", relay_v);
 	#endif
 	for(uint8_t i=0; i<REL_SIZE; i++){
@@ -1025,15 +948,7 @@ void setRelays(void){
 	}
 }
 
-void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim){
-    if (htim->Instance == htim3.Instance){
-    	//led_counter--;
-    	if(!led_counter){
-    		HAL_TIM_Base_Stop_IT(htim);
-    	}
-    	toggleSysLed(led_color);
-    }
-}
+
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin){
 	if( GPIO_Pin==BTNSET_Pin || GPIO_Pin==BTNSEL_Pin ){
 		if( !btn_next ){
@@ -1041,52 +956,28 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin){
 			btn_next = HAL_GetTick() + BUTTON_TO;
 	        btn_long_next = HAL_GetTick() + BUTTON_LONG_TO;
 		}
-		__NOP();
-	} else
-	/*if(GPIO_Pin==BTNSET_Pin) {
-		if(!btn_delay){
-			HAL_TIM_Base_Start_IT(&htim4);
-			btn_delay = 1;
-			btnset_pressed = 1;
-		}
-	} else if(GPIO_Pin==BTNSEL_Pin) {
-		if(!btn_delay){
-			HAL_TIM_Base_Start_IT(&htim4);
-			btn_delay = 1;
-			btnsel_pressed = 1;
-		}
-	} else*/ { // detectors interrupt
-		det_ready = 1;
-		//__NOP();
-	}
+    }
 }
-/*
-void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+
+void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
 {
-  UNUSED(huart);
-
-  uart_ready = 1;
-  HAL_UART_Receive_IT(&huart1, (uint8_t *)uart_buffer, BUFF_SIZE);
+    if (huart != &huart1 || Size == 0 || Size > DMA_BUF_SIZE) return;
+    if (Size < dma_count) {
+        for (uint16_t index = dma_count; index < DMA_BUF_SIZE; index++)
+            uartPushByte(dma_buf[index]);
+        dma_count = 0;
+    }
+    for (uint16_t index = dma_count; index < Size; index++)
+        uartPushByte(dma_buf[index]);
+    dma_count = Size;
+    /* Circular DMA stays enabled. HT/TC/IDLE advance the same cursor. */
 }
-*/
-// Size - это количество накопленных байт в буфере, а не новая порция
-void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size){
-    if(huart == &huart1){
-    	uint16_t tail = DMA_BUF_SIZE - dma_count; // остаток места в буфере DMA
-    	if( Size < dma_count ){ // если буфер был переполнен и пошел на второй круг
-        	memcpy(fifo_buf+fifo_count, dma_buf+dma_count, tail);
-        	fifo_count += tail;
-        	memcpy(fifo_buf+fifo_count, dma_buf, Size);
-        	fifo_count += Size;
-    	} else {
-        	memcpy(fifo_buf+fifo_count, dma_buf+dma_count, Size-dma_count);
-        	fifo_count += (Size-dma_count);
-    	}
-    	dma_count = Size;
-    	dma_ready = 1;
 
-        HAL_UARTEx_ReceiveToIdle_DMA(&huart1, dma_buf, DMA_BUF_SIZE);
-        __HAL_DMA_DISABLE_IT(&hdma_usart1_rx, DMA_IT_HT);
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
+{
+    if (huart == &huart1) {
+        uart_rx_errors++;
+        uart_rx_restart = 1;
     }
 }
 
@@ -1102,6 +993,8 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart){
 void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
+  __disable_irq();
+  NVIC_SystemReset();
   /* User can add his own implementation to report the HAL error return state */
 
   /* USER CODE END Error_Handler_Debug */
