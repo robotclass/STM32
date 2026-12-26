@@ -69,6 +69,8 @@ void Error_Handler(void);
 /* USER CODE BEGIN Private defines */
 
 void blink(void);
+void resetIndicator(void);
+void ledSignal(uint8_t pulses);
 int sendUART(const uint8_t *,uint16_t);
 /* USER CODE END Private defines */
 

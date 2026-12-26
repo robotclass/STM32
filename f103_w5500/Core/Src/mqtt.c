@@ -77,6 +77,7 @@ static int packet(unsigned header,uint8_t *p,unsigned n){
     if(state==SUBACK_WAIT){
         if(header!=0x90||n!=3||be16(p)!=1||p[2]>1) return 0;
         state=CONNECTED;
+        ledSignal(3);
         return publish(availability,"online",1)==0;
     }
     if(header==0xd0&&n==0){ping=0;return 1;}

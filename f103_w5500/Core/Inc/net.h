@@ -18,3 +18,4 @@ void restartSoon(void);
 void networkStart(void);
 void networkPoll(void);
 int factoryReset(void);
+int storageError(void);

@@ -8,7 +8,7 @@
 #ifndef INC_DEFINES_H_
 #define INC_DEFINES_H_
 
-#define VERSION 20
+#define VERSION 21
 
 #define HWRST_TO 3000
 #define CRC8_POLYNOMIAL 0x07

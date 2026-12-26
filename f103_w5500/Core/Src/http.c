@@ -205,9 +205,31 @@ void httpStop(void){
     if(reboot) restartSoon();
     reboot=responding=proxy=connected=0;filled=0;
 }
+static uint8_t transitioning;
+static uint32_t transitionStart;
 static void finish(void){close(HS);httpStop();}
 void httpPoll(void){
     uint8_t status=getSn_SR(HS);
+    // W5500 completes the handshake and FIN exchange asynchronously.
+    // Closing here during SYN_RECV sends a reset before the request arrives.
+    switch(status){
+    case SOCK_SYNRECV:
+    case SOCK_FIN_WAIT:
+    case SOCK_CLOSING:
+    case SOCK_TIME_WAIT:
+    case SOCK_LAST_ACK:
+        if(!transitioning){
+            transitioning=1;
+            transitionStart=HAL_GetTick();
+        }else if(HAL_GetTick()-transitionStart>=5000U){
+            transitioning=0;
+            finish();
+        }
+        return;
+    default:
+        transitioning=0;
+        break;
+    }
     if(status==SOCK_CLOSED){
         httpStop();
         if(socket(HS,Sn_MR_TCP,HTTP_PORT,SF_IO_NONBLOCK)==HS&&listen(HS)!=SOCK_OK) finish();

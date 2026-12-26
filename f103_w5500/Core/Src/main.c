@@ -62,8 +62,8 @@ DMA_HandleTypeDef hdma_usart1_rx;
 
 /* USER CODE BEGIN PV */
 static _Alignas(4) uint8_t dhcp_buffer[2048];
-static uint32_t ledUntil,resetAt;
-static uint8_t resetPending,ledOn,spiFault;
+static uint32_t resetAt;
+static uint8_t resetPending,spiFault;
 static Config pending;
 uint8_t dma_buf[DMA_BUF_SIZE] = {0,};
 uint8_t fifo_buf[FIFO_BUF_SIZE] = {0,};
@@ -163,11 +163,47 @@ static void uartRecoverReceive(void)
 
 
 static int due(uint32_t t){return (int32_t)(HAL_GetTick()-t)>=0;}
-void blink(void){
-    HAL_GPIO_WritePin(LED_GPIO_Port,LED_Pin,GPIO_PIN_SET);
-    ledOn=1;ledUntil=HAL_GetTick()+50;
+// One indicator, serviced only from the main loop. Queue startup events
+// so a fast DHCP lease does not overwrite the link indication.
+static uint8_t signals[6],signalCount,edges,lit,holding,resetDone;
+static uint32_t ledNext,holdStart,faultNext;
+static void lamp(uint8_t on){
+    lit=on;
+    HAL_GPIO_WritePin(LED_GPIO_Port,LED_Pin,on?GPIO_PIN_SET:GPIO_PIN_RESET);
 }
-void restartSoon(void){resetPending=1;resetAt=HAL_GetTick()+250;}
+void ledSignal(uint8_t pulses){
+    if(signalCount<sizeof signals) signals[signalCount++]=pulses;
+}
+void blink(void){
+    if(!holding&&!resetDone&&!edges&&!signalCount){
+        lamp(1);
+        edges=1;
+        ledNext=HAL_GetTick()+50;
+    }
+}
+static void ledPoll(void){
+    uint32_t now=HAL_GetTick();
+    if(resetDone){lamp(1);return;}
+    if(holding){lamp(((now-holdStart)/80U)%2U==0);return;}
+    if(!due(ledNext) && ledNext-now<=400U) return;
+    if(edges){
+        lamp(!lit);
+        edges--;
+        ledNext=now+(edges?100:400);
+    }else if(signalCount){
+        edges=signals[0]*2-1;
+        signalCount--;
+        memmove(signals,signals+1,signalCount);
+        lamp(1);ledNext=now+100;
+    }else if(storageError()&&(due(faultNext)||faultNext-now>3000U)){
+        ledSignal(2);faultNext=now+3000;
+    }
+}
+void resetIndicator(void){resetDone=1;lamp(1);}
+void restartSoon(void){
+    resetPending=1;
+    resetAt=HAL_GetTick()+(resetDone?1000U:250U);
+}
 int sendUART(const uint8_t *data,uint16_t length){
     if(!length||length>UART_MAX_PAYLOAD) return 0;
     uint32_t timeout=20+(uint32_t)length*11000/huart1.Init.BaudRate;
@@ -214,6 +250,7 @@ int main(void)
   MX_TIM1_Init();
   /* USER CODE BEGIN 2 */
   watchdogStart();
+  ledSignal(2);ledPoll();
   if(!configLoad(&config)) config=defaults; // RAM only, never auto-write defaults
   pending=config;
   const uint32_t baud[]={2400,4800,9600,19200,38400,57600,115200};
@@ -227,10 +264,7 @@ int main(void)
   while(1){
     /* USER CODE END WHILE */
     /* USER CODE BEGIN 3 */
-    if(ledOn&&due(ledUntil)){
-        HAL_GPIO_WritePin(LED_GPIO_Port,LED_Pin,GPIO_PIN_RESET);
-        ledOn=0;
-    }
+    ledPoll();
     if(resetPending){
         if(due(resetAt)) NVIC_SystemReset();
     } else {
@@ -537,15 +571,24 @@ static void MX_GPIO_Init(void)
 /* USER CODE BEGIN 4 */
 void buttonHandle(void){
     // Require release after boot before accepting a continuous long press.
-    static uint8_t armed,pressed;
-    static uint32_t start;
+    static uint8_t armed;
     if(HAL_GPIO_ReadPin(HWRST_GPIO_Port,HWRST_Pin)){
-        armed=1;pressed=0;
+        armed=1;
+        if(holding){holding=0;lamp(0);}
     }else if(armed){
-        if(!pressed){start=HAL_GetTick();pressed=1;}
-        if(HAL_GetTick()-start>=HWRST_TO){
-            armed=0;
-            if(factoryReset()) restartSoon();
+        if(!holding){
+            holdStart=HAL_GetTick();
+            holding=1;
+            edges=signalCount=0;
+            ledNext=holdStart;
+            lamp(1);
+        }
+        if(HAL_GetTick()-holdStart>=HWRST_TO){
+            armed=holding=0;
+            lamp(0);
+            if(factoryReset()){
+                restartSoon();
+            }
         }
     }
 }
@@ -562,7 +605,7 @@ void uartHandle(void){
     int ok=0;
     switch(line[0]){
     case UART_CMD_INIT: if(!*arg){networkStart();ok=1;} break;
-    case UART_CMD_VERSION: if(!*arg) reply("20\n");return;
+    case UART_CMD_VERSION: if(!*arg) reply("21\n");return;
     case UART_CMD_SEND: ok=mqttSend(arg)>=0;break;
     case UART_CMD_PROXY: ok=httpProxyResponse(arg);break;
     case UART_CMD_EEPROM_SAVE:
@@ -630,6 +673,7 @@ static void applyAddress(void){
     }
     wizchip_setnetinfo(&info);
     phase=ONLINE;
+    ledSignal(2);
 }
 void networkPoll(void){
     uint8_t sizes[8]={2,2,2,2,2,2,2,2};
@@ -648,6 +692,7 @@ void networkPoll(void){
     if(phase==LINK){
         if(getVERSIONR()!=4){resetChip(1000);return;}
         if(wizphy_getphylink()!=1){nextStep+=250;return;}
+        ledSignal(1);
         linkCheck=HAL_GetTick()+500;
         if(!(config.flags&DHCP_ENABLED)){applyAddress();return;}
         setSHAR(config.mac);

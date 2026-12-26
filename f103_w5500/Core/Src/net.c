@@ -163,8 +163,13 @@ static int scan(Config *out){
     if(good[active]) *out=active?b:a;
     return ra&&rb;
 }
+static int storageFault;
+int storageError(void){return storageFault;}
 int configLoad(Config *out){
-    scan(out);
+    int readable=scan(out);
+    // Old format or blank EEPROM is normal on first start.
+    storageFault=!readable || (good[0]!=good[1]) ||
+        (!good[active] && (banks[0][0]==0xd2 || banks[1][0]==0xd2));
     return good[active];
 }
 static int commit(unsigned slot,uint8_t *b){
@@ -174,7 +179,7 @@ static int commit(unsigned slot,uint8_t *b){
     for(unsigned i=8;i<128;i+=8) if(!pageWrite(base+i,b+i)) return 0;
     return pageWrite(base,b)&&readAt(base,banks[slot],128)&&!memcmp(b,banks[slot],128);
 }
-int configSave(const Config *next){
+static int saveBanks(const Config *next){
     Config old;
     uint8_t b[128];
     if(!validConfig(next)||!scan(&old)) return 0;
@@ -191,10 +196,21 @@ int configSave(const Config *next){
 }
 
 // An explicit reset must replace the backup too.
-int factoryReset(void){
+static int resetBanks(void){
     Config old;
     if(!configSave(&defaults)||!scan(&old)||!good[active]) return 0;
     uint8_t b[128];
     encode(b,&defaults,banks[active][2]+1);
     return commit(active^1,b);
+}
+
+int configSave(const Config *next){
+    if(!validConfig(next)) return 0;
+    storageFault=!saveBanks(next);
+    return !storageFault;
+}
+int factoryReset(void){
+    storageFault=!resetBanks();
+    if(!storageFault) resetIndicator();
+    return !storageFault;
 }
