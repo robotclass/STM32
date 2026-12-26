@@ -10,8 +10,9 @@
 #include <strings.h>
 
 #define HS HTTP_SOCKET
-static char request[2049],page[4608],header[224];
-static unsigned filled,length,sent,headerLen;
+static char request[2049],page[2048],header[224];
+static unsigned filled,length,sent,headerLen,bodyLen;
+static int html;
 static uint32_t opened;
 static int responding,proxy,reboot,connected;
 
@@ -24,50 +25,46 @@ static int append(const char *fmt,...){
     length+=n;
     return 1;
 }
-static int escaped(const char *fmt,const char *s){
-    char buf[100],*p=buf;
-    for(;*s;s++){
+static void escape(char *dst,const char *src){
+    // At most 15 input bytes, each expands to at most six characters.
+    for(;*src;src++){
         const char *entity=NULL;
-        switch(*s){
+        switch(*src){
         case '&':entity="&amp;";break;
         case '"':entity="&quot;";break;
         case '<':entity="&lt;";break;
         case '>':entity="&gt;";break;
         }
-        if(entity){strcpy(p,entity);p+=strlen(p);}else *p++=*s;
+        if(entity){strcpy(dst,entity);dst+=strlen(entity);}
+        else *dst++=*src;
     }
-    *p=0;return append(fmt,buf);
+    *dst=0;
 }
 #define IP(a) (a)[0],(a)[1],(a)[2],(a)[3]
 static int render(void){
     length=0;
     const Config *c=&config;
     uint8_t ip[4],mask[4],gw[4];
+    char client[43],sub[91],pub[91],user[91],login[85];
+    escape(client,c->client);escape(sub,c->sub);escape(pub,c->pub);
+    escape(user,c->user);escape(login,c->login);
     getSIPR(ip);getSUBR(mask);getGAR(gw);
-    if(!append("%s%s%s",html_header,html_css,html_body[0])||
-       !append(html_body[1],VERSION/10,VERSION%10)||!append("%s",html_body[2])||
-       !append(html_body[3],c->flags&DHCP_ENABLED?"checked":"")||
-       !append(html_body[4],IP(c->mac),c->mac[4],c->mac[5])||
-       !append(html_body[5],IP(ip))||!append(html_body[6],IP(mask))||
-       !append(html_body[7],IP(gw))||!append("%s",html_body[8])||
-       !escaped(html_body[9],c->login)||!append("%s",html_body[10])||
-       !append(html_body[11],c->flags&MQTT_ENABLED?"checked":"")||
-       !escaped(html_body[12],c->sub)||!escaped(html_body[13],c->pub)||
-       !append(html_body[14],c->port)||!append(html_body[15],IP(c->broker))||
-       !escaped(html_body[16],c->client)||!escaped(html_body[17],c->user)||
-       !append("%s%s",html_body[18],html_body[19])) return 0;
-    for(unsigned i=0;html_js[i];i++) if(!append("%s",html_js[i])) return 0;
-    return append("%s",html_footer);
+    return append(htmlFields,VERSION/10,VERSION%10,c->flags&DHCP_ENABLED?"checked":"",
+        IP(c->mac),c->mac[4],c->mac[5],IP(ip),IP(mask),IP(gw),
+        c->flags&MQTT_ENABLED?"checked":"",IP(c->broker),(unsigned)c->port,
+        client,sub,pub,user,login);
 }
 static void respond(const char *status,const char *text){
     if(text){
         length=0;
         if(!append("%s",text)) length=0;
     }
+    html=!text;
+    bodyLen=length+(html?sizeof htmlHead+sizeof htmlTail-2:0);
     headerLen=snprintf(header,sizeof header,
         "HTTP/1.1 %s\r\n%sContent-Type: %s; charset=utf-8\r\nContent-Length: %u\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         status,status[0]=='4'&&status[2]=='1'?"WWW-Authenticate: Basic realm=\"DPORT\"\r\n":"",
-        text?"text/plain":"text/html",length);
+        text?"text/plain":"text/html",bodyLen);
     sent=0;responding=1;proxy=0;opened=HAL_GetTick();
 }
 int httpProxyResponse(const char *s){
@@ -240,13 +237,19 @@ void httpPoll(void){
     if(!connected){connected=1;opened=HAL_GetTick();}
     if(HAL_GetTick()-opened>5000){finish();return;}
     if(responding){
-        if(sent==headerLen+length){
+        if(sent==headerLen+bodyLen){
             if(getSn_IR(HS)&Sn_IR_SENDOK){disconnect(HS);httpStop();}
             return;
         }
-        char *data=sent<headerLen?header+sent:page+(sent-headerLen);
-        unsigned n=sent<headerLen?headerLen-sent:headerLen+length-sent;
-        int r=send(HS,(uint8_t*)data,n>512?512:n);
+        const char *data;
+        unsigned offset=sent,n;
+        const unsigned prefix=html?sizeof htmlHead-1:0;
+        if(offset<headerLen){data=header;n=headerLen;}
+        else if((offset-=headerLen)<prefix){data=htmlHead;n=prefix;}
+        else if((offset-=prefix)<length){data=page;n=length;}
+        else {offset-=length;data=htmlTail;n=sizeof htmlTail-1;}
+        n-=offset;
+        int r=send(HS,(uint8_t*)(data+offset),n>512?512:n);
         if(r<0) finish();else sent+=r;
         return;
     }

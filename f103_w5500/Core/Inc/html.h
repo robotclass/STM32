@@ -1,44 +1,8 @@
-/*
- * html.h
- *
- *  Created on: Feb 25, 2025
- *      Author: oleg.evsegneev@gmail.com
- */
-
-#ifndef INC_HTML_H_
-#define INC_HTML_H_
-
-const char *html_header = "<html><head><title>Д-Порт ETH</title></head><body>";
-const char *html_css = "<style>body{color:#373737;font-family: Verdana;} .header{font-weight:bold;padding:10px 0;}#loading{position:fixed;top:0;left:0;width:100%;height:100%;background-color:rgba(0,0,0,.5);display:flex;justify-content:center;align-items:center;z-index:1000}.modal{background-color:#fff;padding:20px;border-radius:10px;box-shadow:0 0 10px rgba(0,0,0,.5);text-align:center}</style>";
-const char *html_js[] = {
-	"<script>",
-	"function start_waiting(){setInterval(async()=>{try{let t=await fetch('/status'),e=await t.text();'ok'===e&&(window.location.href='/')}catch(a){}},5e3)}",
-	"function post_data(t){let e=t==224?[208,209,210,211,186,187,212,213,192,193,194,195,196,197,198].reduce((t,e)=>{let a=document.getElementById(e);return a&&(t[e]='checkbox'===a.type?+a.checked:a.value),t},{}):{};if(t==224&&document.getElementById('199').checked)e[199]=1;e[t]=1;let a=new URLSearchParams(e).toString();fetch('/',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:a}).then(t=>{t.ok?start_waiting():(alert('Ошибка проверки параметров или записи EEPROM'),location.reload())}).catch(t=>{alert('Нет подтверждения сохранения');location.reload()})}",
-	"document.getElementById('form').addEventListener('submit',async function(t){t.preventDefault();if(t.submitter.id==='226'&&!confirm('Сбросить настройки?'))return;document.getElementById('224').disabled=!0,document.getElementById('226').disabled=!0,document.getElementById('191').disabled=!0;let e=t.submitter.id,a=document.getElementById('loading');a.style.display='flex',post_data(e)});",
-	"</script>",
-	NULL
-};
-const char *html_body[] = {
-	"<div id=\"loading\" style=\"display:none;\"><div class=\"modal\"><p>Перезагрузка...</p></div></div>", //0
-	"<h2>Д-ПОРТ-ETH в.%d.%d</h2><form id=\"form\" action=\"/\" method=\"post\"><table>", //1
-	"<tr><td colspan=\"2\" class=\"header\">Сеть</td></tr>", //2
-	"<tr><td>DHCP<td><td><input type=\"checkbox\" id=\"212\" value=\"1\" %s>включить</td></tr>", //3
-	"<tr><td>MAC адрес<td><td><input type=\"text\" id=\"208\" value=\"%X:%X:%X:%X:%X:%X\" maxlength=\"17\"></td></tr>", //4
-	"<tr><td>IP адрес<td><td><input type=\"text\" id=\"209\" value=\"%d.%d.%d.%d\" maxlength=\"15\"></td></tr>", //5
-	"<tr><td>Маска сети<td><td><input type=\"text\" id=\"210\" value=\"%d.%d.%d.%d\" maxlength=\"15\"></td></tr>", //6
-	"<tr><td>Шлюз<td><td><input type=\"text\" id=\"211\" value=\"%d.%d.%d.%d\" maxlength=\"15\"></td></tr>", //7
-	"<tr><td colspan=\"2\" class=\"header\">HTTP</td></tr>", //8
-	"<tr><td>Пользователь<td><td><input type=\"text\" id=\"186\" value=\"%s\" maxlength=\"14\"></td></tr>", //9
-	"<tr><td>Пароль<td><td><input type=\"password\" id=\"187\" autocomplete=\"new-password\" placeholder=\"Без изменений\" maxlength=\"14\"></td></tr>", //10
-	"<tr><td class=\"header\">MQTT<td><td><input type=\"checkbox\" id=\"213\" value=\"1\" %s>включить</td></tr>", //11
-	"<tr><td>Тема подписки<td><td><input type=\"text\" id=\"192\" value=\"%s\" maxlength=\"15\"></td></tr>", //12
-	"<tr><td>Тема публикации<td><td><input type=\"text\" id=\"193\" value=\"%s\" maxlength=\"15\"></td></tr>", //13
-	"<tr><td>Порт<td><td><input type=\"text\" id=\"194\" value=\"%d\" maxlength=\"5\"></td></tr>", //14
-	"<tr><td>IP брокера<td><td><input type=\"text\" id=\"195\" value=\"%d.%d.%d.%d\" maxlength=\"15\"></td></tr>", //15
-	"<tr><td>ID клиента<td><td><input type=\"text\" id=\"196\" value=\"%s\" maxlength=\"7\"></td></tr>", //16
-	"<tr><td>Пользователь<td><td><input type=\"text\" id=\"197\" value=\"%s\" maxlength=\"15\"></td></tr>", //17
-	"<tr><td>Пароль<td><td><input type=\"password\" id=\"198\" autocomplete=\"new-password\" placeholder=\"Без изменений\" maxlength=\"15\"></td></tr>", //18
-	"<tr><td colspan=\"3\"><label><input type=\"checkbox\" id=\"199\">Очистить пароль MQTT</label></td></tr><tr><td><button id=\"224\" value=\"1\">Сохранить</button>&nbsp;<button id=\"226\" value=\"1\">Сброс EEPROM</button>&nbsp;<button id=\"191\" value=\"1\">Перезагрузка</button></td></tr></table></form>" //19
-};
-const char *html_footer = "</body></html>";
-#endif
+#pragma once
+// Stream static markup from flash. Only the middle contains settings.
+static const char htmlHead[]=
+"<!doctype html><html lang=ru><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><title>D-PORT ETH</title><style>*{box-sizing:border-box}body{margin:4vh auto;padding:0 16px;max-width:844px;background:#f4f4f4;color:#333;font:15px Arial}header,footer,nav,h3{display:flex;align-items:center;gap:12px}header{gap:14px}header div,svg{background:#252525;border-radius:9px;height:76px}header div{flex:1;display:flex;align-items:center;gap:12px;padding:0 20px;color:white;font-weight:bold;font-size:21px}svg{order:1;width:116px;padding:20px}small{font:14px monospace;color:#ddd}@media(max-width:430px){header{gap:8px}header div{font-size:16px;padding:0 10px;gap:6px}svg{width:82px;padding:10px}small{font-size:12px}}main{display:grid;gap:14px;margin:14px 0}@media(min-width:720px){main{grid-template-columns:1fr 1fr}section:nth-child(2){grid-area:1/2/3}}section,nav{background:white;border:1px solid #ddd;border-radius:12px;padding:18px}h3{color:#1982d1;margin:0 0 16px;border-bottom:1px solid #ddd;padding-bottom:13px;font-size:18px}label{display:flex;align-items:center;justify-content:space-between;margin-top:10px;color:#444;font-size:14px}h3 label{margin:0 0 0 auto;font-weight:400}input{width:55%;padding:9px;border:1px solid #ccc;border-radius:6px;color:inherit;font:14px monospace}input[type=checkbox]{width:17px;height:17px;accent-color:#1982d1;margin:0 7px 0 0}button{font:inherit;border:0;background:#eee;color:inherit;padding:11px;border-radius:7px}button:first-child{background:#1982d1;color:white;font-weight:bold}button:last-child{margin-left:auto;color:#ad3d38;background:white}nav{flex-wrap:wrap}footer{justify-content:space-between;padding:8px}a{color:#146eae;font-size:14px;text-underline-offset:3px}output{display:block;text-align:center;margin:8px}button:disabled{opacity:.5}</style><header><svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 270 129\" width=\"76\" fill=\"#00a7e9\"><path fill-rule=\"evenodd\" d=\"M41 63l-1-4-3-3-5-2h-13v21l12-1 5-2 3-4zM65 128h-18l-26-38h-2v38h-19v-90h23l14 1 12 4 5 3 3 5 2 5 1 7-2 9-2 4-7 6-9 5 29 41zM222 83l1 8 2 8 5 5 6 4 9 1h7l8-3 10-5v17l-2 3-11 4-13 2-9-1-12-4-9-8-7-10-3-8-2-13 1-9 4-13 8-10 9-8 12-5h9l14 1 11 4v19l-11-5-9-2h-7l-7 2-6 4-4 5-3 8zM222 83zM177 111l9-11-7-7 7-16h9l2-9-2-17h-9l-7-15 7-7-6-9-12-9-7 7-15-7v-10l-10-1-15 1-1 10-15 7-7-7-8 6-10 12 7 7-6 15h-10l-1 12 1 14h10l6 16-7 7 7 8 11 10 7-7 16 6v10l9 2 16-2v-10l15-6 7 7zM110 87l6 4 6 3 5 2h11l8-2 7-4 6-7 5-10 1-10-2-10-4-8-6-6-11-6-9-1-9 2-10 5-5 5-2 3-5 11v11l4 12zM110 87z\"/></svg><div>D-PORT ETH";
+static const char htmlFields[]=
+"<small>v%d.%d</small></div></header><form id=\"form\"><main><section><h3>Сеть<label><input id=\"212\" type=checkbox %s>DHCP</label></h3><label>MAC-адрес<input id=\"208\" maxlength=\"17\" value=\"%02X:%02X:%02X:%02X:%02X:%02X\"></label><label>IP-адрес<input id=\"209\" maxlength=\"15\" value=\"%d.%d.%d.%d\"></label><label>Маска сети<input id=\"210\" maxlength=\"15\" value=\"%d.%d.%d.%d\"></label><label>Шлюз<input id=\"211\" maxlength=\"15\" value=\"%d.%d.%d.%d\"></label></section><section><h3>MQTT<label><input id=\"213\" type=checkbox %s>Включить</label></h3><label>IP брокера<input id=\"195\" maxlength=\"15\" value=\"%d.%d.%d.%d\"></label><label>Порт<input id=\"194\" maxlength=\"5\" value=\"%u\"></label><label>ID клиента<input id=\"196\" maxlength=\"7\" value=\"%s\"></label><label>Тема подписки<input id=\"192\" maxlength=\"15\" value=\"%s\"></label><label>Тема публикации<input id=\"193\" maxlength=\"15\" value=\"%s\"></label><label>Пользователь<input id=\"197\" maxlength=\"15\" value=\"%s\"></label><label>Пароль<input id=\"198\" maxlength=\"15\" type=password autocomplete=new-password placeholder=\"Без изменений\"></label><label style=\"justify-content:start;margin-top:19px\"><input id=\"199\" type=checkbox>Очистить пароль MQTT</label></section><section><h3>Доступ по HTTP</h3><label>Пользователь<input id=\"186\" maxlength=\"14\" value=\"%s\"></label><label>Пароль";
+static const char htmlTail[]=
+"<input id=\"187\" maxlength=\"14\" type=password autocomplete=new-password placeholder=\"Без изменений\"></label></section></main><nav><button id=\"224\">Сохранить</button><button id=\"191\">Перезагрузка</button><button id=\"226\">Сброс EEPROM</button></nav><output></output></form><footer><a href=\"https://robotclass.ru/\">robotclass.ru</a><a href=\"https://robotclass.ru/articles/d-port-eth\">Описание проекта ↗</a></footer><script>const f=document.querySelector('form'),o=f.querySelector('output');f.onsubmit=async e=>{e.preventDefault();let k=e.submitter.id;if(k==226&&!confirm('Сбросить настройки?'))return;let p=new URLSearchParams;if(k==224)for(let a of f.querySelectorAll('input')){if(a.id==199&&!a.checked)continue;p.set(a.id,a.type=='checkbox'?+a.checked:a.value)}p.set(k,1);for(let b of f.querySelectorAll('button'))b.disabled=true;try{let r=await fetch('/',{method:'POST',body:p});if(!r.ok)throw Error(r.status==500?'Ошибка EEPROM':'Проверьте настройки');o.value='Перезагрузка…';setTimeout(()=>location.reload(),4500)}catch(x){o.value=x.message;for(let b of f.querySelectorAll('button'))b.disabled=false}}</script></html>";
