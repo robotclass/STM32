@@ -1,0 +1,119 @@
+/*
+ * defines.h
+ *
+ *  Created on: Dec 25, 2024
+ *      Author: oleg.evsegneev@gmail.com
+ */
+
+#ifndef INC_DEFINES_H_
+#define INC_DEFINES_H_
+
+#define VERSION 1
+
+#define HWRST_TO 3000
+#define CRC8_POLYNOMIAL 0x07
+#define DEFAULT_AUTOINIT 1
+#define DEFAULT_DHCP 1
+#define DEFAULT_MQTT 0
+#define DEFAULT_BAUD 6
+
+#define UART_MAX_PAYLOAD 256
+#define ETHERNET_BUF_MAX_SIZE (1024 * 2)
+#define HTTP_BUF_MAX_SIZE (1024)
+
+#define DHCP_SOCKET     0
+//#define DNS_SOCKET      1
+#define HTTP_SOCKET     2
+#define SOCKET_MQTT		3
+
+// NET
+#define NET_MAC { 0xEA, 0x11, 0x22, 0x33, 0x01, 0x01 }
+#define NET_IP {192, 168, 0, 100}
+#define NET_MASK {255, 255, 255, 0}
+#define NET_GATEWAY {192, 168, 0, 1}
+
+//HTTP
+#define HTTP_PORT 80
+#define HTTP_USERNAME "admin"
+#define HTTP_PASSWORD "123"
+
+// MQTT
+#define MQTT_PORT 1883
+#define MQTT_BROKER {192, 168, 0, 1}
+
+#define MQTT_CLIENT_ID "dport"
+#define MQTT_USERNAME "dport"
+#define MQTT_PASSWORD ""
+#define MQTT_PUBLISH_TOPIC "dport/up"
+#define MQTT_SUBSCRIBE_TOPIC "dport/down"
+#define MQTT_KEEP_ALIVE 60      // unit : second
+#define MQTT_TIMEOUT (1000 * 1) // unit : millisecond
+
+// UART
+#define UART_BAUD_RATES {3, 6, 12, 24, 48, 72, 144} // 2400/800, 4800/800, ...
+
+#define UART_CMD_VERSION	0xB0
+#define UART_CMD_INIT 		0xB1
+#define UART_CMD_SEND		0xB2
+#define UART_CMD_PROXY		0xB3
+
+#define UART_CMD_HTTP_USR 	0xBA
+#define UART_CMD_HTTP_PWD	0xBB
+
+#define UART_CMD_MQTT_SUBT	0xC0
+#define UART_CMD_MQTT_PUBT	0xC1
+#define UART_CMD_MQTT_PORT	0xC2
+#define UART_CMD_MQTT_BROKER	0xC3
+#define UART_CMD_MQTT_CLIENTID	0xC4
+#define UART_CMD_MQTT_USR	0xC5
+#define UART_CMD_MQTT_PWD	0xC6
+
+#define UART_CMD_NET_MAC	0xD0
+#define UART_CMD_NET_IP		0xD1
+#define UART_CMD_NET_MASK	0xD2
+#define UART_CMD_NET_GATEWAY	0xD3
+#define UART_CMD_NET_DHCP	0xD4
+#define UART_CMD_NET_MQTT	0xD5
+
+#define UART_CMD_EEPROM_SAVE	0xE0
+#define UART_CMD_EEPROM_LOAD	0xE1
+#define UART_CMD_EEPROM_RESET	0xE2
+
+#define UART_CMD_RESET			0xBF
+
+#define FIFO_BUF_SIZE 64
+#define DMA_BUF_SIZE 32
+
+// Ошибки
+#define ERROR_ETH_INIT 1
+#define ERROR_MQTT_INIT 2
+
+// EEPROM
+#define EEPROM_I2C_ADDRESS 0xA0
+
+#define EEPROM_SETTINGS_BASE 0x00
+#define EEPROM_SETTINGS_AUTOINIT 0
+#define EEPROM_SETTINGS_DHCP 1
+#define EEPROM_SETTINGS_MQTT 2
+
+#define EEPROM_SETTINGS_BAUD 0x01
+#define EEPROM_SETTINGS_CRC 0x07
+
+#define EEPROM_ETH_MAC 0x08
+#define EEPROM_ETH_IP 0x10
+#define EEPROM_ETH_MASK 0x18
+#define EEPROM_ETH_GATEWAY 0x20
+
+#define EEPROM_MQTT_BROKER 0x30
+#define EEPROM_MQTT_PORT 0x38
+
+#define EEPROM_MQTT_CLIENT_ID 0x40
+#define EEPROM_MQTT_USERNAME 0x48
+#define EEPROM_MQTT_PASSWORD 0x58
+#define EEPROM_MQTT_PUBLISH_TOPIC 0x68
+#define EEPROM_MQTT_SUBSCRIBE_TOPIC 0x78
+
+#define EEPROM_HTTP_USERNAME 0x88
+#define EEPROM_HTTP_PASSWORD 0x98
+
+#endif /* INC_DEFINES_H_ */
