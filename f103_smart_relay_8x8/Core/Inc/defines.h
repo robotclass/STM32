@@ -8,7 +8,7 @@
 #ifndef INC_DEFINES_H_
 #define INC_DEFINES_H_
 
-#define VERSION 2
+#define VERSION "2.2"
 
 /* USART1 carries commands. EEPROM diagnostics use I2C to ESP32. */
 #define UART_DEBUG_LOG 0

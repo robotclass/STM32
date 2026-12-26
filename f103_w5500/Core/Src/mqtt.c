@@ -12,19 +12,21 @@ static uint8_t rx[768],tx[600];
 static unsigned used,queued;
 static uint32_t since,lastTx,pingAt,ackAt;
 static uint16_t seq=1,waiting;
-static uint8_t ping,retry;
+static uint8_t ping,retryStep;
+static uint32_t retryStart,retryWait;
 static char availability[32];
 
 void mqttStop(void){
     state=IDLE;
     since=HAL_GetTick();
-    retry=ping=0;
+    ping=0;
     queued=used=waiting=0;
 }
 static void drop(void){
     close(SN);
     mqttStop();
-    retry=1;
+    retryStart=HAL_GetTick();
+    retryWait=retryDelay(&retryStep);
 }
 static int queue(int n){
     if(n<=0||n>(int)sizeof tx) return 0;
@@ -77,6 +79,7 @@ static int packet(unsigned header,uint8_t *p,unsigned n){
     if(state==SUBACK_WAIT){
         if(header!=0x90||n!=3||be16(p)!=1||p[2]>1) return 0;
         state=CONNECTED;
+        retryStep=0;
         ledSignal(3);
         return publish(availability,"online",1)==0;
     }
@@ -128,7 +131,8 @@ static int receivePacket(void){
 void mqttPoll(void){
     uint32_t now=HAL_GetTick();
     if(state==IDLE){
-        if(retry&&now-since<3000) return;
+        if(now-retryStart<retryWait) return;
+        retryWait=0;
         head=count=0;
         if(socket(SN,Sn_MR_TCP,0,SF_IO_NONBLOCK)!=SN||
            connect(SN,config.broker,config.port)<0){drop();return;}

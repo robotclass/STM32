@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "defines.h"
+#include "uart_crc.h"
 
 /* USER CODE END Includes */
 
@@ -191,7 +192,7 @@ static uint8_t uartReadLine(uint8_t *line)
     memmove(fifo_buf, fifo_buf + length, fifo_count - length);
     fifo_count -= length;
     __set_PRIMASK(interrupt_state);
-    return 1;
+    return linkDecode(line,length);
 }
 
 static void uartRecoverReceive(void)
@@ -809,6 +810,12 @@ static int parseRule(const char *p,struct Rule *r){
     // Legacy state field is accepted but outputs are the only source of state.
     return (*p=='0'||*p=='1') && !p[1] && ((!r->det)==(!r->sig));
 }
+static void sendResponse(const char *data,unsigned length){
+    static uint8_t frame[384+LINK_OVERHEAD];
+    if(!length||data[length-1]!='\n') return;
+    unsigned n=linkEncode(frame,sizeof frame,(const uint8_t*)data,length-1);
+    if(n) HAL_UART_Transmit(&huart1,frame,n,200);
+}
 static void processLine(char *line){
     char *end=strchr(line,'\n');
     if(!end) return;
@@ -879,12 +886,12 @@ static void processLine(char *line){
         }
         uart_send_buf[pos-1] = ']';
         uart_send_buf[pos++] = '\n';
-        HAL_UART_Transmit(&huart1, (uint8_t*)uart_send_buf, pos, 200);
+        sendResponse(uart_send_buf, pos);
         break;
     // тестирование
     case 'T':
         sprintf(uart_send_buf, "OK\n");
-        HAL_UART_Transmit(&huart1, (uint8_t*)uart_send_buf, strlen(uart_send_buf), 200);
+        sendResponse(uart_send_buf, strlen(uart_send_buf));
         pulseGreen();
         break;
     // состояние реле
@@ -915,19 +922,19 @@ static void processLine(char *line){
         uart_send_buf[pos++] = ']';
         uart_send_buf[pos++] = '\n';
 
-        HAL_UART_Transmit(&huart1, (uint8_t*)uart_send_buf, pos, 200);
+        sendResponse(uart_send_buf, pos);
         pulseGreen();
         break;
     // сброс
     case 'R':
         sprintf(uart_send_buf, "OK\n");
-        HAL_UART_Transmit(&huart1, (uint8_t*)uart_send_buf, strlen(uart_send_buf), 200);
+        sendResponse(uart_send_buf, strlen(uart_send_buf));
         NVIC_SystemReset();
         break;
     // версия
     case 'V':
-        sprintf(uart_send_buf, "%d\n", VERSION);
-        HAL_UART_Transmit(&huart1, (uint8_t*)uart_send_buf, strlen(uart_send_buf), 200);
+        sprintf(uart_send_buf, "%s\n", VERSION);
+        sendResponse(uart_send_buf, strlen(uart_send_buf));
         break;
     }
 

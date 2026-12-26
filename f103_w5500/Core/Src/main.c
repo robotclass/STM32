@@ -31,6 +31,7 @@
 //#include "dhcp.h"
 
 #include "defines.h"
+#include "uart_crc.h"
 #include "net.h"
 #include "mqtt.h"
 #include "http.h"
@@ -142,7 +143,7 @@ static uint8_t uartReadLine(uint8_t *line)
     memmove(fifo_buf, fifo_buf + length, fifo_count - length);
     fifo_count -= length;
     __set_PRIMASK(interrupt_state);
-    return 1;
+    return linkDecode(line,length);
 }
 
 static void uartRecoverReceive(void)
@@ -205,9 +206,21 @@ void restartSoon(void){
     resetAt=HAL_GetTick()+(resetDone?1000U:250U);
 }
 int sendUART(const uint8_t *data,uint16_t length){
-    if(!length||length>UART_MAX_PAYLOAD) return 0;
-    uint32_t timeout=20+(uint32_t)length*11000/huart1.Init.BaudRate;
-    return HAL_UART_Transmit(&huart1,(uint8_t*)data,length,timeout)==HAL_OK;
+    // Each MQTT/HTTP line becomes an independent frame. A final LF is optional.
+    if(!length||length>UART_MAX_PAYLOAD||memchr(data,0,length)) return 0;
+    uint8_t frame[UART_MAX_PAYLOAD+LINK_OVERHEAD];
+    unsigned start=0;
+    for(unsigned i=0;i<=length;i++){
+        if(i<length && data[i]!='\n') continue;
+        if(i>start){
+            unsigned n=linkEncode(frame,sizeof frame,data+start,i-start);
+            if(!n) return 0;
+            uint32_t timeout=20+n*11000U/huart1.Init.BaudRate;
+            if(HAL_UART_Transmit(&huart1,frame,n,timeout)!=HAL_OK) return 0;
+        }
+        start=i+1;
+    }
+    return 1;
 }
 static void watchdogStart(void){
     IWDG->KR=0xCCCC;
@@ -605,7 +618,7 @@ void uartHandle(void){
     int ok=0;
     switch(line[0]){
     case UART_CMD_INIT: if(!*arg){networkStart();ok=1;} break;
-    case UART_CMD_VERSION: if(!*arg) reply("21\n");return;
+    case UART_CMD_VERSION: if(!*arg) reply("22\n");return;
     case UART_CMD_SEND: ok=mqttSend(arg)>=0;break;
     case UART_CMD_PROXY: ok=httpProxyResponse(arg);break;
     case UART_CMD_EEPROM_SAVE:
@@ -642,8 +655,11 @@ void W5500_WriteBuff(uint8_t *buff,uint16_t len){
 uint8_t W5500_ReadByte(void){uint8_t b;W5500_ReadBuff(&b,1);return b;}
 void W5500_WriteByte(uint8_t b){W5500_WriteBuff(&b,1);}
 
-static enum {OFF,RESET_LOW,BOOT,LINK,LEASE,ONLINE} phase;
-static uint32_t nextStep,linkCheck,leaseStart;
+static enum {OFF,RESET_LOW,BOOT,LINK,DHCP_WAIT,LEASE,ONLINE} phase;
+static uint32_t nextStep,linkCheck,leaseStart,leaseWait;
+static uint8_t leaseStep,badSamples,resetStage,healthySamples;
+static uint32_t lastReset;
+static wiz_NetInfo expectedNet;
 static int assigned,conflict;
 static void onLease(void){assigned=1;}
 static void onConflict(void){conflict=1;}
@@ -651,7 +667,9 @@ static void resetChip(unsigned delay){
     mqttStop();httpStop();
     W5500_Unselect();
     HAL_GPIO_WritePin(WRST_GPIO_Port,WRST_Pin,GPIO_PIN_RESET);
-    nextStep=HAL_GetTick()+delay;
+    lastReset=HAL_GetTick();
+    nextStep=lastReset+delay;
+    badSamples=healthySamples=0;
     phase=RESET_LOW;
 }
 void networkStart(void){
@@ -671,54 +689,127 @@ static void applyAddress(void){
         memcpy(info.ip,config.ip,4);memcpy(info.gw,config.gateway,4);memcpy(info.sn,config.mask,4);
         info.dhcp=NETINFO_STATIC;
     }
+    expectedNet=info;
     wizchip_setnetinfo(&info);
+    leaseStep=0;
     phase=ONLINE;
     ledSignal(2);
 }
+static void stopServices(void){
+    mqttStop();
+    httpStop();
+    close(HTTP_SOCKET);
+    close(SOCKET_MQTT);
+}
+static void waitForLease(void){
+    if(phase==ONLINE) stopServices();
+    DHCP_stop();
+    uint8_t zero[4]={0};
+    setSIPR(zero);
+    leaseStart=HAL_GetTick();
+    leaseWait=retryDelay(&leaseStep);
+    phase=DHCP_WAIT;
+}
+static void beginLease(void){
+    assigned=conflict=0;
+    DHCP_init(DHCP_SOCKET,dhcp_buffer);
+    reg_dhcp_cbfunc(onLease,onLease,onConflict);
+    phase=LEASE;
+    leaseStart=HAL_GetTick();
+}
+// Only local SPI/register failures count. No external server is probed.
+static int registersOK(void){
+    uint8_t mac[6],ip[4],mask[4],gw[4];
+    int priorFault=spiFault;
+    spiFault=0;
+    if(getVERSIONR()!=4) return 0;
+    if(phase!=BOOT){
+        getSHAR(mac);
+        if(memcmp(mac,config.mac,6)) return 0;
+    }
+    if(phase==ONLINE){
+        getSIPR(ip);getSUBR(mask);getGAR(gw);
+        if(memcmp(ip,expectedNet.ip,4)||memcmp(mask,expectedNet.sn,4)||
+           memcmp(gw,expectedNet.gw,4)) return 0;
+        // Closed/connecting sockets are normal. A wrong hardware mode is not.
+        if(getSn_SR(HTTP_SOCKET)!=SOCK_CLOSED &&
+           (getSn_MR(HTTP_SOCKET)&15)!=Sn_MR_TCP) return 0;
+        if((config.flags&MQTT_ENABLED)&&getSn_SR(SOCKET_MQTT)!=SOCK_CLOSED &&
+           (getSn_MR(SOCKET_MQTT)&15)!=Sn_MR_TCP) return 0;
+    }
+    return !priorFault&&!spiFault;
+}
+static void badChipSample(void){
+    healthySamples=0;
+    if(badSamples<5) badSamples++;
+    uint32_t gap=resetStage?300000U:60000U;
+    if(badSamples==5 && HAL_GetTick()-lastReset>=gap){
+        resetStage=1;
+        resetChip(5);
+    }
+}
 void networkPoll(void){
-    uint8_t sizes[8]={2,2,2,2,2,2,2,2};
-    if(phase==OFF||!due(nextStep)) return;
-    nextStep=HAL_GetTick();
+    uint32_t now=HAL_GetTick();
+    if(phase==OFF) return;
     if(phase==RESET_LOW){
+        if(!due(nextStep)) return;
         spiFault=0;
         HAL_GPIO_WritePin(WRST_GPIO_Port,WRST_Pin,GPIO_PIN_SET);
-        phase=BOOT;nextStep+=150;return;
-    }
-    if(spiFault){resetChip(1000);return;}
-    if(phase==BOOT){
-        if(getVERSIONR()!=4||wizchip_init(sizes,sizes)!=0){resetChip(1000);return;}
-        phase=LINK;
-    }
-    if(phase==LINK){
-        if(getVERSIONR()!=4){resetChip(1000);return;}
-        if(wizphy_getphylink()!=1){nextStep+=250;return;}
-        ledSignal(1);
-        linkCheck=HAL_GetTick()+500;
-        if(!(config.flags&DHCP_ENABLED)){applyAddress();return;}
-        setSHAR(config.mac);
-        assigned=conflict=0;
-        DHCP_init(DHCP_SOCKET,dhcp_buffer);
-        reg_dhcp_cbfunc(onLease,onLease,onConflict);
-        phase=LEASE;leaseStart=HAL_GetTick();
+        phase=BOOT;
+        linkCheck=now+150;
+        return;
     }
     if(due(linkCheck)){
-        linkCheck=HAL_GetTick()+500;
-        if(getVERSIONR()!=4||wizphy_getphylink()!=1){resetChip(250);return;}
+        linkCheck=now+1000U;
+        if(!registersOK()){badChipSample();return;}
+        if(phase==BOOT){
+            uint8_t sizes[8]={2,2,2,2,2,2,2,2};
+            if(wizchip_init(sizes,sizes)!=0){badChipSample();return;}
+            setSHAR(config.mac);
+            if(spiFault){badChipSample();return;}
+            phase=LINK;
+        }
+        int link=wizphy_getphylink();
+        if(spiFault||link<0){badChipSample();return;}
+        badSamples=0;
+        if(healthySamples<60 && ++healthySamples==60) resetStage=0;
+        if(link!=1){
+            if(phase==ONLINE) stopServices();
+            if(phase!=LINK && (config.flags&DHCP_ENABLED)) DHCP_stop();
+            phase=LINK;
+            return;
+        }
+        if(phase==LINK){
+            ledSignal(1);
+            if(!(config.flags&DHCP_ENABLED)) applyAddress();
+            else if(leaseWait && now-leaseStart<leaseWait) phase=DHCP_WAIT;
+            else beginLease();
+            return;
+        }
+    }
+    if(badSamples||spiFault||phase==BOOT||phase==LINK) return;
+    if(phase==DHCP_WAIT){
+        if(now-leaseStart>=leaseWait) beginLease();
+        return;
     }
     if(config.flags&DHCP_ENABLED){
         int status=DHCP_run();
-        if(conflict||status==DHCP_FAILED||status==DHCP_STOPPED||
-           (phase==LEASE&&HAL_GetTick()-leaseStart>30000)){
-            resetChip(2000);return;
-        }
+        if(spiFault) return;
         if(assigned||status==DHCP_IP_CHANGED){
-            if(phase==ONLINE){mqttStop();httpStop();close(HTTP_SOCKET);close(SOCKET_MQTT);}
-            assigned=0;applyAddress();
+            if(phase==ONLINE) stopServices();
+            assigned=0;
+            leaseWait=0;
+            applyAddress();
+        }else if(conflict||status==DHCP_FAILED||status==DHCP_STOPPED||
+                 (phase==LEASE&&now-leaseStart>=8000U)){
+            // Bound each discovery round before the library retries internally.
+            waitForLease();
+            return;
         }
     }
     if(phase==ONLINE){
         httpPoll();
-        if((config.flags&MQTT_ENABLED)&&!resetPending) mqttPoll();
+        if((config.flags&MQTT_ENABLED)&&!resetPending&&!spiFault) mqttPoll();
     }
 }
 

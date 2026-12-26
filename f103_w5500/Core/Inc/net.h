@@ -19,3 +19,11 @@ void networkStart(void);
 void networkPoll(void);
 int factoryReset(void);
 int storageError(void);
+
+// Independent counters for DHCP transactions and MQTT sessions.
+static inline uint32_t retryDelay(uint8_t *step){
+    static const uint16_t seconds[]={3,5,10,30,60,120,300};
+    uint32_t delay=1000U*seconds[*step];
+    if(*step+1U<sizeof seconds/sizeof seconds[0]) ++*step;
+    return delay;
+}
