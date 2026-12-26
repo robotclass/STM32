@@ -1,20 +1,20 @@
-/*
- * net.h
- *
- *  Created on: Mar 23, 2025
- *      Author: olege
- */
-
-#ifndef INC_NET_H_
-#define INC_NET_H_
-
-#include "dhcp.h"
-
-//void netSetCallbacks( void (*ind_cb)(), void (*log_cb)(const char* fmt, ...), void (*down_cb)(const char* str) );
-
-extern wiz_NetInfo net_info;
-extern uint8_t net_dhcp;
-extern uint8_t net_mqtt;
-
-
-#endif /* INC_NET_H_ */
+#pragma once
+#include <stdint.h>
+typedef struct {
+    uint8_t flags, baud, mac[6], ip[4], mask[4], gateway[4], broker[4];
+    uint16_t port;
+    char client[8], user[16], password[16], pub[16], sub[16];
+    char login[15], secret[15];
+} Config;
+enum { AUTO=1, DHCP_ENABLED=2, MQTT_ENABLED=4 };
+extern Config config;
+extern const Config defaults;
+int validConfig(const Config *);
+int configField(Config *,unsigned,const char *);
+int configSave(const Config *);
+int configLoad(Config *);
+int number(const char *,unsigned);
+void restartSoon(void);
+void networkStart(void);
+void networkPoll(void);
+int factoryReset(void);

@@ -21,6 +21,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "dhcp.h"
 #include <stdarg.h>
 #include <string.h>
 #include <stdio.h>
@@ -60,28 +61,19 @@ UART_HandleTypeDef huart1;
 DMA_HandleTypeDef hdma_usart1_rx;
 
 /* USER CODE BEGIN PV */
-// NET
-volatile uint8_t ip_assigned = 0;
-uint8_t dhcp_buffer[1024];
-
-// UART
-uint8_t uart_baud; // действительная скорость = 300<<uart_baud (300,600,1200,..,115200)
+static _Alignas(4) uint8_t dhcp_buffer[2048];
+static uint32_t ledUntil,resetAt;
+static uint8_t resetPending,ledOn,spiFault;
+static Config pending;
 uint8_t dma_buf[DMA_BUF_SIZE] = {0,};
 uint8_t fifo_buf[FIFO_BUF_SIZE] = {0,};
 volatile uint16_t fifo_count = 0;
 volatile uint16_t dma_count = 0;
-volatile uint8_t dma_ready = 0;
+
 
 // разное
-volatile uint32_t hwrst_next = 0;
 
-uint8_t auto_init = 0;
-uint8_t led_state = 0;
-uint8_t ethernet_on = 0;
-uint8_t mqtt_on = 0;
-uint8_t http_on = 0;
 
-uint16_t error_state = 0;
 
 /* USER CODE END PV */
 
@@ -95,7 +87,7 @@ static void MX_USART1_UART_Init(void);
 static void MX_TIM1_Init(void);
 /* USER CODE BEGIN PFP */
 
-uint8_t ethernetInit(void);
+
 
 void uartHandle(void);
 void buttonHandle(void);
@@ -104,126 +96,94 @@ void buttonHandle(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+/* UART producer runs in the DMA/USART interrupt; the main loop takes lines
+ * under a short critical section. Oversized input is discarded to newline. */
+static volatile uint32_t uart_rx_overflows = 0;
+static volatile uint32_t uart_rx_errors = 0;
+static volatile uint8_t uart_rx_discard = 0;
+static volatile uint8_t uart_rx_restart = 0;
 
-// вычисление CRC-8
-uint8_t crc8(uint8_t *data, uint8_t length) {
-    uint8_t crc = 0x00;
-
-    for (uint8_t i = 0; i < length; i++) {
-        crc ^= data[i];
-
-        for (uint8_t j = 0; j < 8; j++) {
-            if (crc & 0x80) {
-                crc = (crc << 1) ^ CRC8_POLYNOMIAL;
-            } else {
-                crc <<= 1;
-            }
-        }
+static void uartPushByte(uint8_t value)
+{
+    if (uart_rx_discard) {
+        if (value == '\n') uart_rx_discard = 0;
+        return;
     }
-
-    return crc;
+    if (!value) {fifo_count=0;uart_rx_discard=1;return;}
+    if (fifo_count >= FIFO_BUF_SIZE) {
+        fifo_count = 0;
+        uart_rx_overflows++;
+        uart_rx_discard = value != '\n';
+        return;
+    }
+    fifo_buf[fifo_count++] = value;
 }
 
-// индикация ошибки
-void interErrorMode(){
-	HAL_TIM_Base_Start_IT(&htim1);
+static uint8_t uartReadLine(uint8_t *line)
+{
+    uint16_t length = 0;
+    uint32_t interrupt_state = __get_PRIMASK();
+    __disable_irq();
+    while (length < fifo_count && fifo_buf[length] != '\n') length++;
+    if (length == fifo_count) {
+        __set_PRIMASK(interrupt_state);
+        return 0;
+    }
+    length++;
+    if (length >= FIFO_BUF_SIZE) {
+        memmove(fifo_buf, fifo_buf + length, fifo_count - length);
+        fifo_count -= length;
+        uart_rx_overflows++;
+        __set_PRIMASK(interrupt_state);
+        return 0;
+    }
+    memcpy(line, fifo_buf, length);
+    line[length] = '\0';
+    memmove(fifo_buf, fifo_buf + length, fifo_count - length);
+    fifo_count -= length;
+    __set_PRIMASK(interrupt_state);
+    return 1;
 }
 
-// мигание индикатором n раз
-void blinkn(uint8_t n, uint8_t t){
-	for(uint8_t i=0; i<n; i++){
-		HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_SET);
-		HAL_Delay(t);
-		HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_RESET);
-		HAL_Delay(t);
-	}
+static void uartRecoverReceive(void)
+{
+    if (!uart_rx_restart) return;
+    HAL_UART_AbortReceive(&huart1);
+    uint32_t interrupt_state = __get_PRIMASK();
+    __disable_irq();
+    fifo_count = 0;
+    dma_count = 0;
+    uart_rx_discard = 0;
+    uart_rx_restart = 0;
+    __set_PRIMASK(interrupt_state);
+    __HAL_UART_CLEAR_OREFLAG(&huart1);
+    if (HAL_UARTEx_ReceiveToIdle_DMA(&huart1, dma_buf, DMA_BUF_SIZE) != HAL_OK)
+        uart_rx_restart = 1;
 }
 
-// мигание индикатором
+
+static int due(uint32_t t){return (int32_t)(HAL_GetTick()-t)>=0;}
 void blink(void){
-	HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_SET);
-	HAL_Delay(50);
-	HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_RESET);
-	HAL_Delay(50);
+    HAL_GPIO_WritePin(LED_GPIO_Port,LED_Pin,GPIO_PIN_SET);
+    ledOn=1;ledUntil=HAL_GetTick()+50;
+}
+void restartSoon(void){resetPending=1;resetAt=HAL_GetTick()+250;}
+int sendUART(const uint8_t *data,uint16_t length){
+    if(!length||length>UART_MAX_PAYLOAD) return 0;
+    uint32_t timeout=20+(uint32_t)length*11000/huart1.Init.BaudRate;
+    return HAL_UART_Transmit(&huart1,(uint8_t*)data,length,timeout)==HAL_OK;
+}
+static void watchdogStart(void){
+    IWDG->KR=0xCCCC;
+    IWDG->KR=0x5555;
+    IWDG->PR=5;
+    IWDG->RLR=1562;
+    while(IWDG->SR){}
+    IWDG->KR=0xAAAA;
 }
 
-// извлечение из строки IP адреса
-uint8_t scanIP( char* str, uint8_t* ip ){
-    int i = 0;
-    while (*str && i < 4) {
-        ip[i] = 0;
-        while (*str >= '0' && *str <= '9') {
-            ip[i] = ip[i] * 10 + (*str - '0');
-            str++;
-        }
-        i++;
-
-        if (*str == '.') {
-        	str++;
-        }
-    }
-	if (i != 4) {
-		return 0;
-	}
-
-	return 1;
-}
-
-// извлечение из строки MAC адреса
-uint8_t scanMAC( char* str, uint8_t* mac ){
-    int i = 0;
-    while (*str && i < 6) {
-    	mac[i] = (uint8_t)strtol(str, &str, 16);
-        i++;
-
-        if (*str == ':') {
-        	str++;
-        }
-    }
-	if (i != 6) {
-		return 0;
-	}
-
-	return 1;
-}
-
-// сохранение значения в EEPROM
-void storeEEPROM( uint8_t addr, uint8_t dir, uint8_t* data, uint8_t len ){
-	if(dir){
-		HAL_I2C_Mem_Write(&hi2c1, EEPROM_I2C_ADDRESS, addr, I2C_MEMADD_SIZE_8BIT, data, len, HAL_MAX_DELAY);
-		HAL_Delay(5);
-	} else {
-		HAL_I2C_Mem_Read(&hi2c1, EEPROM_I2C_ADDRESS, addr, I2C_MEMADD_SIZE_8BIT, data, len, HAL_MAX_DELAY);
-	}
-}
-
-// отправка массива байт по UART
-void sendUART( const uint8_t *data, uint16_t length ){
-	if( length && length < UART_MAX_PAYLOAD ){
-	    uint8_t data_[length + 1];
-	    memcpy(data_, data, length);
-
-	    data_[length] = crc8(data_, length);
-		HAL_UART_Transmit(&huart1, data_, length+1, HAL_MAX_DELAY);
-	}
-}
-
-// отправка строки с параметрами UART
-void printfUART(const char* fmt, ...) {
-    char buff[256];
-    va_list args;
-    va_start(args, fmt);
-    vsnprintf(buff, sizeof(buff), fmt, args);
-    HAL_UART_Transmit(&huart1, (uint8_t*)buff, strlen(buff),
-                      HAL_MAX_DELAY);
-    va_end(args);
-}
 /* USER CODE END 0 */
 
-/**
-  * @brief  The application entry point.
-  * @retval int
-  */
 int main(void)
 {
 
@@ -253,59 +213,32 @@ int main(void)
   MX_USART1_UART_Init();
   MX_TIM1_Init();
   /* USER CODE BEGIN 2 */
-    HAL_UARTEx_ReceiveToIdle_DMA(&huart1, dma_buf, DMA_BUF_SIZE); // запуск UART в DMA режиме
-	__HAL_DMA_DISABLE_IT(&hdma_usart1_rx, DMA_IT_HT); // отключение прерывание по половине DMA буфера
-	HAL_TIM_Base_Start_IT(&htim1);
-
-    blinkn(1,50);
-
-	// если eeprom пуста
-	// сброс настроек в EEPROM
-	if( !checkEEPROM() ){
-		blinkn(10,50);
-		#ifdef DEBUG
-		printfUART("HW Reset\n");
-		#endif
-		resetEEPROM();
-	// считывание настроек из EEPROM
-	} else {
-		loadEEPROM();
-	}
-
-	if( auto_init ){
-		ethernet_on = ethernetInit(); // инциализация Ethernet
-		if( !ethernet_on ){
-			error_state |= ERROR_ETH_INIT;
-			interErrorMode();
-		} else {
-			if( net_mqtt ){ // если mqtt включен в настройках
-				mqtt_on = mqttInit(); // включение mqtt
-				if( !mqtt_on ){
-					error_state |= ERROR_MQTT_INIT;
-					interErrorMode();
-				}
-			}
-
-			http_on = httpInit(); // включение http
-		}
-	}
-
+  watchdogStart();
+  if(!configLoad(&config)) config=defaults; // RAM only, never auto-write defaults
+  pending=config;
+  const uint32_t baud[]={2400,4800,9600,19200,38400,57600,115200};
+  huart1.Init.BaudRate=baud[config.baud];
+  if(HAL_UART_Init(&huart1)!=HAL_OK || HAL_TIM_Base_Start_IT(&htim1)!=HAL_OK) Error_Handler();
+  uart_rx_restart=1;
+  uartRecoverReceive();
+  if(config.flags&AUTO) networkStart();
   /* USER CODE END 2 */
-
-  /* Infinite loop */
   /* USER CODE BEGIN WHILE */
-  while (1)
-  {
+  while(1){
     /* USER CODE END WHILE */
-
     /* USER CODE BEGIN 3 */
-	  buttonHandle();
-	  uartHandle();
-	  if(mqtt_on) mqttHandle();
-	  if(http_on) httpHandle();
-	  if( net_info.dhcp == NETINFO_DHCP ){
-		  DHCP_run();
-	  }
+    if(ledOn&&due(ledUntil)){
+        HAL_GPIO_WritePin(LED_GPIO_Port,LED_Pin,GPIO_PIN_RESET);
+        ledOn=0;
+    }
+    if(resetPending){
+        if(due(resetAt)) NVIC_SystemReset();
+    } else {
+        buttonHandle();
+        if(!resetPending) uartHandle();
+        if(!resetPending) networkPoll();
+    }
+    IWDG->KR=0xAAAA;
   }
   /* USER CODE END 3 */
 }
@@ -602,363 +535,49 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
-// проверка не пуста ли EEPROM
-uint8_t checkEEPROM(){
-	uint8_t data[8];
-	HAL_I2C_Mem_Read(&hi2c1, EEPROM_I2C_ADDRESS, EEPROM_SETTINGS_BASE, I2C_MEMADD_SIZE_8BIT, data, 8, HAL_MAX_DELAY);
-	return data[EEPROM_SETTINGS_CRC] == crc8(data, 7);
-}
-
-// сброс EEPROM до значений по умолчанию
-void resetEEPROM(void){
-	#ifdef DEBUG
-	printfUART("Fill EEPROM with defaults...");
-	#endif
-
-	auto_init = DEFAULT_AUTOINIT;
-	net_dhcp = DEFAULT_DHCP;
-	net_mqtt = DEFAULT_MQTT;
-
-	uart_baud = DEFAULT_BAUD;
-
-	uint8_t mac[6] = NET_MAC;
-	memcpy(net_info.mac, mac, 6);
-
-	uint8_t ip[4] = NET_IP;
-	memcpy(net_info.ip, ip, 4);
-
-	uint8_t sn[4] = NET_MASK;
-	memcpy(net_info.sn, sn, 4);
-
-	uint8_t gw[4] = NET_GATEWAY;
-	memcpy(net_info.gw, gw, 4);
-
-	mqttResetSettings();
-	httpResetSettings();
-
-	#ifdef DEBUG
-	printfUART("ok\n");
-	#endif
-	saveEEPROM();
-	NVIC_SystemReset();
-}
-
-// сохранение настроек в EEPROM
-void saveEEPROM(void){
-	#ifdef DEBUG
-	printfUART("Save EEPROM...");
-	#endif
-
-	// сохранение настроек
-	uint8_t data[8];
-	data[EEPROM_SETTINGS_BASE] = (auto_init<<EEPROM_SETTINGS_AUTOINIT) | (net_dhcp<<EEPROM_SETTINGS_DHCP | (net_mqtt<<EEPROM_SETTINGS_MQTT));
-	data[EEPROM_SETTINGS_BAUD] = uart_baud;
-	data[EEPROM_SETTINGS_CRC] = crc8(data, 7);
-
-	HAL_I2C_Mem_Write(&hi2c1, EEPROM_I2C_ADDRESS, EEPROM_SETTINGS_BASE, I2C_MEMADD_SIZE_8BIT, data, 8, HAL_MAX_DELAY);
-	HAL_Delay(5);
-
-	// сохранение net_info
-	HAL_I2C_Mem_Write(&hi2c1, EEPROM_I2C_ADDRESS, EEPROM_ETH_MAC, I2C_MEMADD_SIZE_8BIT, net_info.mac, 6, HAL_MAX_DELAY);
-	HAL_Delay(5);
-	HAL_I2C_Mem_Write(&hi2c1, EEPROM_I2C_ADDRESS, EEPROM_ETH_IP, I2C_MEMADD_SIZE_8BIT, net_info.ip, 4, HAL_MAX_DELAY);
-	HAL_Delay(5);
-	HAL_I2C_Mem_Write(&hi2c1, EEPROM_I2C_ADDRESS, EEPROM_ETH_MASK, I2C_MEMADD_SIZE_8BIT, net_info.sn, 4, HAL_MAX_DELAY);
-	HAL_Delay(5);
-	HAL_I2C_Mem_Write(&hi2c1, EEPROM_I2C_ADDRESS, EEPROM_ETH_GATEWAY, I2C_MEMADD_SIZE_8BIT, net_info.gw, 4, HAL_MAX_DELAY);
-	HAL_Delay(5);
-
-	mqttSaveEEPROM();
-	httpSaveEEPROM();
-
-	#ifdef DEBUG
-	printfUART("ok\n");
-	#endif
-}
-
-// чтение настроек из EEPROM
-void loadEEPROM(void){
-	#ifdef DEBUG
-	printfUART("Load EEPROM...");
-	#endif
-
-	// чтение настроек
-	uint8_t data[8];
-	HAL_I2C_Mem_Read(&hi2c1, EEPROM_I2C_ADDRESS, EEPROM_SETTINGS_BASE, I2C_MEMADD_SIZE_8BIT, data, 8, HAL_MAX_DELAY);
-
-	auto_init = data[EEPROM_SETTINGS_BASE] & (1<<EEPROM_SETTINGS_AUTOINIT);
-	net_dhcp = data[EEPROM_SETTINGS_BASE] & (1<<EEPROM_SETTINGS_DHCP);
-	net_mqtt = data[EEPROM_SETTINGS_BASE] & (1<<EEPROM_SETTINGS_MQTT);
-	uart_baud = data[EEPROM_SETTINGS_BAUD];
-
-	switch( net_dhcp>0 ){
-		case 0: net_info.dhcp = NETINFO_STATIC; break;
-		case 1: net_info.dhcp = NETINFO_DHCP; break;
-	}
-
-	// чтение net_info
-	HAL_I2C_Mem_Read(&hi2c1, EEPROM_I2C_ADDRESS, EEPROM_ETH_MAC, I2C_MEMADD_SIZE_8BIT, net_info.mac, 6, HAL_MAX_DELAY);
-	HAL_I2C_Mem_Read(&hi2c1, EEPROM_I2C_ADDRESS, EEPROM_ETH_IP, I2C_MEMADD_SIZE_8BIT, net_info.ip, 4, HAL_MAX_DELAY);
-	HAL_I2C_Mem_Read(&hi2c1, EEPROM_I2C_ADDRESS, EEPROM_ETH_MASK, I2C_MEMADD_SIZE_8BIT, net_info.sn, 4, HAL_MAX_DELAY);
-	HAL_I2C_Mem_Read(&hi2c1, EEPROM_I2C_ADDRESS, EEPROM_ETH_GATEWAY, I2C_MEMADD_SIZE_8BIT, net_info.gw, 4, HAL_MAX_DELAY);
-
-	mqttLoadEEPROM();
-	httpLoadEEPROM();
-
-	#ifdef DEBUG
-	printfUART("ok\n");
-	#endif
-}
-
-// обработчик нажатий на кнопки
 void buttonHandle(void){
-    if( hwrst_next && HAL_GetTick() > hwrst_next ){
-		blinkn(5,50);
-    	resetEEPROM();
+    // Require release after boot before accepting a continuous long press.
+    static uint8_t armed,pressed;
+    static uint32_t start;
+    if(HAL_GPIO_ReadPin(HWRST_GPIO_Port,HWRST_Pin)){
+        armed=1;pressed=0;
+    }else if(armed){
+        if(!pressed){start=HAL_GetTick();pressed=1;}
+        if(HAL_GetTick()-start>=HWRST_TO){
+            armed=0;
+            if(factoryReset()) restartSoon();
+        }
     }
 }
-
-// обработчик UART сообщений
+static void reply(const char *msg){sendUART((const uint8_t*)msg,strlen(msg));}
 void uartHandle(void){
-	uint8_t data_ready = 0;
-	uint8_t data[FIFO_BUF_SIZE];
-	uint8_t tmp[FIFO_BUF_SIZE];
-
-	// реализация FIFO поведения буфера fifo_buf
-	// вырезаем кусок до \n
-	// сдвигаем остатки в начало буфера
-	if( dma_ready ){
-		dma_ready = 0;
-		for( uint8_t i=0; i<fifo_count; i++ ){
-			if( fifo_buf[i]=='\n' ){ // ищем \n
-				data_ready = 1;
-				memcpy(data, fifo_buf, i+1); // копируем в data кусок буфера до символа \n
-				memcpy(tmp, fifo_buf+i+1, FIFO_BUF_SIZE-i-1); // копируем в tmp остаток буфера
-				memcpy(fifo_buf, tmp, FIFO_BUF_SIZE); // копируем в буфер остаток tmp
-				fifo_count -= (i+1); // уменьшаем действительный размер буфера
-				break;
-			}
-		}
-	}
-
-	if( data_ready ){
-        data_ready = 0;
-
-        char strv[32];
-        char str[32];
-
-        uint8_t v_ready = 0;
-        uint8_t v_collect_idx = 0;
-
-        // сборка сообщения
-        // начало - код команды, конец - символ \n
-        uint8_t v_collect = 0;
-        for( uint8_t i=0; i<FIFO_BUF_SIZE; i++){
-        	if( data[i] >= 0xB0 && data[i] <= 0xEF ){
-        		v_collect = 1;
-        	}
-            if( v_collect ){
-                str[v_collect_idx++] = data[i];
-                if( v_collect_idx == FIFO_BUF_SIZE ){
-                	break;
-                }
-
-                if( data[i] == '\n' ){
-                	if( v_collect_idx > 0 ) { // сообщение не пустое
-                		v_ready = 1;
-                	}
-                	break;
-                }
-            }
+    uint8_t line[FIFO_BUF_SIZE];
+    uartRecoverReceive();
+    if(!uartReadLine(line)) return;
+    char *end=strchr((char*)line,'\n');
+    if(!end || line[0]<0xB0 || line[0]>0xEF) return;
+    if(end>(char*)line+1 && end[-1]=='\r') end--;
+    *end=0;
+    char *arg=(char*)line+1;
+    int ok=0;
+    switch(line[0]){
+    case UART_CMD_INIT: if(!*arg){networkStart();ok=1;} break;
+    case UART_CMD_VERSION: if(!*arg) reply("20\n");return;
+    case UART_CMD_SEND: ok=mqttSend(arg)>=0;break;
+    case UART_CMD_PROXY: ok=httpProxyResponse(arg);break;
+    case UART_CMD_EEPROM_SAVE:
+    case UART_CMD_EEPROM_RESET:
+        if(!*arg && (line[0]==UART_CMD_EEPROM_SAVE?configSave(&pending):factoryReset())){
+            ok=1;restartSoon();
         }
-
-        if( v_ready ){
-        	str[v_collect_idx-1] = '\0';
-
-            // команды
-        	switch( str[0] ){
-        	case UART_CMD_INIT:
-            	if( ethernet_on )
-            		return;
-            	ethernet_on = ethernetInit();
-            	if( !ethernet_on ){
-        			error_state |= ERROR_ETH_INIT;
-        			interErrorMode();
-        			printfUART("E001");
-            	} else {
-            		if( net_mqtt ){
-            			mqtt_on = mqttInit();
-            			if( !mqtt_on ){
-                			error_state |= ERROR_MQTT_INIT;
-            				interErrorMode();
-            				printfUART("E002");
-            			}
-            		}
-
-            		http_on = httpInit();
-            		if( !error_state ){
-            			printfUART("OK");
-            		}
-            	}
-            	break;
-
-        	case UART_CMD_NET_DHCP:
-        		net_dhcp = str[2] - 48;
-            	switch( net_dhcp ){
-            		case 0: net_info.dhcp = NETINFO_STATIC; break;
-            		case 1: net_info.dhcp = NETINFO_DHCP; break;
-            	}
-    			printfUART("OK");
-            	break;
-
-            case UART_CMD_NET_MQTT:
-            	net_mqtt = str[2] - 48;
-    			printfUART("OK");
-            	break;
-
-            case UART_CMD_NET_MAC:
-            	strncpy(strv, str+1, v_collect_idx-1);
-            	if( scanMAC(strv, net_info.mac) != 0 ){
-    				#ifdef DEBUG
-            		printfUART("Net Bad MAC\n");
-    				#endif
-            		printfUART("E003");
-            		break;
-            	}
-    			printfUART("OK");
-                break;
-
-            case UART_CMD_NET_IP:
-        		strncpy(strv, str+1, v_collect_idx-1);
-        		if( !scanIP(strv, net_info.ip) ){
-					#ifdef DEBUG
-        			printfUART("Net Bad IP\n");
-					#endif
-        			printfUART("E004");
-        			break;
-        		}
-    			printfUART("OK");
-            	break;
-
-        	case UART_CMD_NET_MASK:
-        		strncpy(strv, str+1, v_collect_idx-1);
-        		if( !scanIP(strv, net_info.sn) ){
-					#ifdef DEBUG
-        			printfUART("Net Bad Mask\n");
-					#endif
-        			printfUART("E005");
-        			break;
-        		}
-    			printfUART("OK");
-            	break;
-
-        	case UART_CMD_NET_GATEWAY:
-        		strncpy(strv, str+1, v_collect_idx-1);
-        		if( !scanIP(strv, net_info.gw) ){
-					#ifdef DEBUG
-        			printfUART("Net Bad Gateway IP\n");
-					#endif
-        			printfUART("E006");
-        			break;
-        		}
-    			printfUART("OK");
-            	break;
-
-        	case UART_CMD_HTTP_USR:
-                strncpy((char*)httpGetSettings()->username, str+1, v_collect_idx-1);
-    			printfUART("OK");
-                break;
-
-        	case UART_CMD_HTTP_PWD:
-                strncpy((char*)httpGetSettings()->password, str+1, v_collect_idx-1);
-    			printfUART("OK");
-                break;
-
-        	case UART_CMD_MQTT_BROKER:
-        		strncpy(strv, str+1, v_collect_idx-1);
-        		if( !scanIP(strv, mqttGetSettings()->broker_ip) ){
-					#ifdef DEBUG
-        			printfUART("MQTT Bad Broker IP\n");
-					#endif
-        			printfUART("E007");
-        			break;
-        		}
-				#ifdef DEBUG
-            	printfUART("MQTT Broker IP: %d.%d.%d.%d\n",
-            		mqttGetSettings()->broker_ip[0],
-					mqttGetSettings()->broker_ip[1],
-					mqttGetSettings()->broker_ip[2],
-					mqttGetSettings()->broker_ip[3]);
-				#endif
-    			printfUART("OK");
-            	break;
-
-        	case UART_CMD_PROXY:
-        		strncpy(strv, str+1, v_collect_idx-1);
-        		httpProxyResponse(strv);
-        		break;
-
-        	case UART_CMD_SEND:
-                strncpy(strv, str+1, v_collect_idx-1);
-
-            	if (mqttSend( strv ) < 0){
-					#ifdef DEBUG
-            		printfUART("MQTT Pub failed\n");
-					#endif
-            		break;
-            	}
-    			printfUART("OK");
-            	break;
-
-        	case UART_CMD_VERSION:
-            	printfUART("%d", VERSION);
-            	break;
-
-        	case UART_CMD_MQTT_PUBT:
-                strncpy((char*)mqttGetSettings()->pub_topic, str+1, v_collect_idx-1);
-    			printfUART("OK");
-            	break;
-
-        	case UART_CMD_MQTT_SUBT:
-            	strncpy((char*)mqttGetSettings()->sub_topic, str+1, v_collect_idx-1);
-    			printfUART("OK");
-            	break;
-
-        	case UART_CMD_MQTT_USR:
-                strncpy((char*)mqttGetSettings()->username, str+1, v_collect_idx-1);
-    			printfUART("OK");
-                break;
-
-        	case UART_CMD_MQTT_PWD:
-                strncpy((char*)mqttGetSettings()->password, str+1, v_collect_idx-1);
-    			printfUART("OK");
-                break;
-
-        	case UART_CMD_EEPROM_SAVE:
-        		saveEEPROM();
-        		NVIC_SystemReset();
-        		break;
-
-        	case UART_CMD_EEPROM_LOAD:
-        		loadEEPROM();
-    			printfUART("OK");
-        		break;
-
-        	case UART_CMD_EEPROM_RESET:
-        		blinkn(5,50);
-        		resetEEPROM();
-    			printfUART("OK");
-        		break;
-
-        	case UART_CMD_RESET:
-				#ifdef DEBUG
-        		printfUART("System Reset\n");
-				#endif
-        		NVIC_SystemReset();
-                break;
-        	}
-        }
-	}
+        break;
+    case UART_CMD_EEPROM_LOAD: ok=!*arg && configLoad(&pending);break;
+    case UART_CMD_RESET:if(!*arg){ok=1;restartSoon();}break;
+    default:
+        if((line[0]==UART_CMD_NET_DHCP||line[0]==UART_CMD_NET_MQTT)&&*arg=='=') arg++;
+        ok=configField(&pending,line[0],arg);
+    }
+    reply(ok?"OK\n":"ERR\n");
 }
 
 void W5500_Select(void) {
@@ -970,130 +589,93 @@ void W5500_Unselect(void) {
 }
 
 void W5500_ReadBuff(uint8_t* buff, uint16_t len) {
-    HAL_SPI_Receive(&hspi1, buff, len, HAL_MAX_DELAY);
+    if(HAL_SPI_Receive(&hspi1,buff,len,30)!=HAL_OK){
+        spiFault=1;memset(buff,0,len);
+    }
 }
-
-void W5500_WriteBuff(uint8_t* buff, uint16_t len) {
-    HAL_SPI_Transmit(&hspi1, buff, len, HAL_MAX_DELAY);
+void W5500_WriteBuff(uint8_t *buff,uint16_t len){
+    if(HAL_SPI_Transmit(&hspi1,buff,len,30)!=HAL_OK) spiFault=1;
 }
+uint8_t W5500_ReadByte(void){uint8_t b;W5500_ReadBuff(&b,1);return b;}
+void W5500_WriteByte(uint8_t b){W5500_WriteBuff(&b,1);}
 
-uint8_t W5500_ReadByte(void) {
-    uint8_t byte;
-    W5500_ReadBuff(&byte, sizeof(byte));
-    return byte;
+static enum {OFF,RESET_LOW,BOOT,LINK,LEASE,ONLINE} phase;
+static uint32_t nextStep,linkCheck,leaseStart;
+static int assigned,conflict;
+static void onLease(void){assigned=1;}
+static void onConflict(void){conflict=1;}
+static void resetChip(unsigned delay){
+    mqttStop();httpStop();
+    W5500_Unselect();
+    HAL_GPIO_WritePin(WRST_GPIO_Port,WRST_Pin,GPIO_PIN_RESET);
+    nextStep=HAL_GetTick()+delay;
+    phase=RESET_LOW;
 }
-
-void W5500_WriteByte(uint8_t byte) {
-    W5500_WriteBuff(&byte, sizeof(byte));
+void networkStart(void){
+    if(phase!=OFF) return;
+    reg_wizchip_cs_cbfunc(W5500_Select,W5500_Unselect);
+    reg_wizchip_spi_cbfunc(W5500_ReadByte,W5500_WriteByte);
+    reg_wizchip_spiburst_cbfunc(W5500_ReadBuff,W5500_WriteBuff);
+    resetChip(5);
 }
-
-// событие - IP выдан
-void Callback_IPAssigned(void) {
-	#ifdef DEBUG
-    printfUART("Callback: IP assigned! Leased time: %d sec\n", getDHCPLeasetime());
-	#endif
-    ip_assigned = 1;
+static void applyAddress(void){
+    wiz_NetInfo info={0};
+    memcpy(info.mac,config.mac,6);
+    if(config.flags&DHCP_ENABLED){
+        getIPfromDHCP(info.ip);getGWfromDHCP(info.gw);getSNfromDHCP(info.sn);
+        info.dhcp=NETINFO_DHCP;
+    }else{
+        memcpy(info.ip,config.ip,4);memcpy(info.gw,config.gateway,4);memcpy(info.sn,config.mask,4);
+        info.dhcp=NETINFO_STATIC;
+    }
+    wizchip_setnetinfo(&info);
+    phase=ONLINE;
 }
-
-// событие - конфликт IP
-void Callback_IPConflict(void) {
-	#ifdef DEBUG
-    printfUART("Callback: IP conflict!\n");
-	#endif
+void networkPoll(void){
+    uint8_t sizes[8]={2,2,2,2,2,2,2,2};
+    if(phase==OFF||!due(nextStep)) return;
+    nextStep=HAL_GetTick();
+    if(phase==RESET_LOW){
+        spiFault=0;
+        HAL_GPIO_WritePin(WRST_GPIO_Port,WRST_Pin,GPIO_PIN_SET);
+        phase=BOOT;nextStep+=150;return;
+    }
+    if(spiFault){resetChip(1000);return;}
+    if(phase==BOOT){
+        if(getVERSIONR()!=4||wizchip_init(sizes,sizes)!=0){resetChip(1000);return;}
+        phase=LINK;
+    }
+    if(phase==LINK){
+        if(getVERSIONR()!=4){resetChip(1000);return;}
+        if(wizphy_getphylink()!=1){nextStep+=250;return;}
+        linkCheck=HAL_GetTick()+500;
+        if(!(config.flags&DHCP_ENABLED)){applyAddress();return;}
+        setSHAR(config.mac);
+        assigned=conflict=0;
+        DHCP_init(DHCP_SOCKET,dhcp_buffer);
+        reg_dhcp_cbfunc(onLease,onLease,onConflict);
+        phase=LEASE;leaseStart=HAL_GetTick();
+    }
+    if(due(linkCheck)){
+        linkCheck=HAL_GetTick()+500;
+        if(getVERSIONR()!=4||wizphy_getphylink()!=1){resetChip(250);return;}
+    }
+    if(config.flags&DHCP_ENABLED){
+        int status=DHCP_run();
+        if(conflict||status==DHCP_FAILED||status==DHCP_STOPPED||
+           (phase==LEASE&&HAL_GetTick()-leaseStart>30000)){
+            resetChip(2000);return;
+        }
+        if(assigned||status==DHCP_IP_CHANGED){
+            if(phase==ONLINE){mqttStop();httpStop();close(HTTP_SOCKET);close(SOCKET_MQTT);}
+            assigned=0;applyAddress();
+        }
+    }
+    if(phase==ONLINE){
+        httpPoll();
+        if((config.flags&MQTT_ENABLED)&&!resetPending) mqttPoll();
+    }
 }
-
-// инициализация Ethernet
-uint8_t ethernetInit(){
-	#ifdef DEBUG
-	printfUART("Ethernet init begin\n");
-	#endif
-
-	HAL_GPIO_WritePin(WRST_GPIO_Port, WRST_Pin, GPIO_PIN_SET);
-
-	reg_wizchip_cs_cbfunc(W5500_Select, W5500_Unselect);
-	reg_wizchip_spi_cbfunc(W5500_ReadByte, W5500_WriteByte);
-	reg_wizchip_spiburst_cbfunc(W5500_ReadBuff, W5500_WriteBuff);
-
-	#ifdef DEBUG
-	printfUART("Calling wizchip_init()...\n");
-	#endif
-	uint8_t rx_tx_buff_sizes[] = {2, 2, 2, 2, 2, 2, 2, 2};
-	wizchip_init(rx_tx_buff_sizes, rx_tx_buff_sizes);
-
-	// ожидание физического соединения
-	#ifdef DEBUG
-	printfUART("Ethernet wait link...");
-	#endif
-	while( !wizphy_getphylink() ){
-		HAL_Delay(100);
-	}
-	#ifdef DEBUG
-	printfUART("on\n");
-	#endif
-
-	// ожидание адреса DHCP
-	if( net_info.dhcp == NETINFO_DHCP ){
-		#ifdef DEBUG
-		printfUART("DHCP init...");
-		#endif
-
-		// set MAC address before using DHCP
-		setSHAR(net_info.mac);
-
-		DHCP_init(DHCP_SOCKET, dhcp_buffer);
-
-		reg_dhcp_cbfunc(
-				Callback_IPAssigned,
-				Callback_IPAssigned,
-				Callback_IPConflict
-		);
-
-		#ifdef DEBUG
-		printfUART("ok\nGet IP from DHCP...");
-		#endif
-
-		// actually should be called in a loop, e.g. by timer
-		uint32_t ctr = 10000;
-		while((!ip_assigned) && (ctr > 0)) {
-			DHCP_run();
-			HAL_Delay(1);
-			ctr--;
-		}
-		if(!ip_assigned) {
-			#ifdef DEBUG
-			printfUART("\r\nIP was not assigned :(\n");
-			#endif
-
-			blink();
-			return 0;
-		}
-
-		printfUART("ok\n");
-
-		getIPfromDHCP(net_info.ip);
-		getGWfromDHCP(net_info.gw);
-		getSNfromDHCP(net_info.sn);
-	}
-
-	#ifdef DEBUG
-	printfUART(
-		"IP:  %d.%d.%d.%d\n"
-		"GW:  %d.%d.%d.%d\n"
-	    "Net: %d.%d.%d.%d\n",
-	    net_info.ip[0], net_info.ip[1], net_info.ip[2], net_info.ip[3],
-	    net_info.gw[0], net_info.gw[1], net_info.gw[2], net_info.gw[3],
-	    net_info.sn[0], net_info.sn[1], net_info.sn[2], net_info.sn[3]
-	);
-	#endif
-
-	wizchip_setnetinfo(&net_info);
-
-	#ifdef DEBUG
-	printfUART("Ethernet init end\n");
-	#endif
-	return 1;
-}
-// ---------------- Прерывания
 
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim) {
     if (htim->Instance == TIM1) {
@@ -1101,39 +683,25 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim) {
     }
 }
 
-void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin){
- 	if( GPIO_Pin==HWRST_Pin ){
- 		if( !HAL_GPIO_ReadPin(HWRST_GPIO_Port, HWRST_Pin) ){
- 			if( !hwrst_next ){
- 				hwrst_next = HAL_GetTick() + HWRST_TO;
- 			}
- 		} else {
- 			hwrst_next = 0;
- 		}
-		__NOP();
-	} else {
-		__NOP();
-	}
+void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
+{
+    if (huart != &huart1 || Size == 0 || Size > DMA_BUF_SIZE) return;
+    if (Size < dma_count) {
+        for (uint16_t index = dma_count; index < DMA_BUF_SIZE; index++)
+            uartPushByte(dma_buf[index]);
+        dma_count = 0;
+    }
+    for (uint16_t index = dma_count; index < Size; index++)
+        uartPushByte(dma_buf[index]);
+    dma_count = Size;
+    /* Circular DMA stays enabled. HT/TC/IDLE advance the same cursor. */
 }
 
-// Size - это количество накопленных байт в буфере, а не новая порция
-void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size){
-    if(huart == &huart1){
-    	uint16_t tail = DMA_BUF_SIZE - dma_count; // остаток места в буфере DMA
-    	if( Size < dma_count ){ // если буфер был переполнен и пошел на второй круг
-        	memcpy(fifo_buf+fifo_count, dma_buf+dma_count, tail);
-        	fifo_count += tail;
-        	memcpy(fifo_buf+fifo_count, dma_buf, Size);
-        	fifo_count += Size;
-    	} else {
-        	memcpy(fifo_buf+fifo_count, dma_buf+dma_count, Size-dma_count);
-        	fifo_count += (Size-dma_count);
-    	}
-    	dma_count = Size;
-    	dma_ready = 1;
-
-        HAL_UARTEx_ReceiveToIdle_DMA(&huart1, dma_buf, DMA_BUF_SIZE);
-        __HAL_DMA_DISABLE_IT(&hdma_usart1_rx, DMA_IT_HT);
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
+{
+    if (huart == &huart1) {
+        uart_rx_errors++;
+        uart_rx_restart = 1;
     }
 }
 
@@ -1151,6 +719,7 @@ void Error_Handler(void)
   /* USER CODE BEGIN Error_Handler_Debug */
   /* User can add his own implementation to report the HAL error return state */
   __disable_irq();
+  NVIC_SystemReset();
   while (1)
   {
   }

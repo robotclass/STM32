@@ -8,7 +8,7 @@
 #ifndef INC_DEFINES_H_
 #define INC_DEFINES_H_
 
-#define VERSION 1
+#define VERSION 20
 
 #define HWRST_TO 3000
 #define CRC8_POLYNOMIAL 0x07
@@ -81,8 +81,8 @@
 
 #define UART_CMD_RESET			0xBF
 
-#define FIFO_BUF_SIZE 64
-#define DMA_BUF_SIZE 32
+#define FIFO_BUF_SIZE 512
+#define DMA_BUF_SIZE 128
 
 // Ошибки
 #define ERROR_ETH_INIT 1

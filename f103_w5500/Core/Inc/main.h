@@ -68,19 +68,8 @@ void Error_Handler(void);
 
 /* USER CODE BEGIN Private defines */
 
-void SYST_time_handler(void);
-
 void blink(void);
-uint8_t scanIP( char* str, uint8_t* ip );
-uint8_t scanMAC( char* str, uint8_t* mac );
-void storeEEPROM( uint8_t addr, uint8_t dir, uint8_t* data, uint8_t len );
-void sendUART( const uint8_t *data, uint16_t length );
-void printfUART(const char* fmt, ...);
-
-uint8_t checkEEPROM(void);
-void resetEEPROM(void);
-void saveEEPROM(void);
-void loadEEPROM(void);
+int sendUART(const uint8_t *,uint16_t);
 /* USER CODE END Private defines */
 
 #ifdef __cplusplus
